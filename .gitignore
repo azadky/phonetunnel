@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+*.log
+
+# Android build outputs & signing keys
+android/build/
+android/*.apk
+android/*.keystore
+android/*.idsig
+
+# Mac Go & App bundle build outputs
+mac/phonetunnel
+mac/PhoneTunnel.app/
+mac-app/build/
+
+# Local secrets / runtime state
+token
+last_hotspot
