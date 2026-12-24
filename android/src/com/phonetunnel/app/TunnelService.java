@@ -1,5 +1,6 @@
 package com.phonetunnel.app;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -13,6 +14,7 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.security.SecureRandom;
@@ -21,22 +23,30 @@ public final class TunnelService extends Service {
     private static final String TAG = "PhoneTunnel.Service";
     private static final String CHANNEL_ID = "phonetunnel_channel";
     private static final int NOTIF_ID = 10808;
+    private static final int REQ_KEEPALIVE = 10820;
+    private static final int REQ_RESTART = 10821;
+    private static final long KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000L; // 10 min watchdog
 
     public static final String ACTION_START = "com.phonetunnel.app.START";
     public static final String ACTION_STOP = "com.phonetunnel.app.STOP";
+    public static final String ACTION_UPDATE_CONFIG = "com.phonetunnel.app.UPDATE_CONFIG";
+    public static final String ACTION_RESTART_BROADCAST = "com.phonetunnel.app.RESTART_TUNNEL";
+    public static final String ACTION_KEEPALIVE_BROADCAST = "com.phonetunnel.app.KEEPALIVE";
     public static final String EXTRA_TOKEN = "token";
+    public static final String EXTRA_HOTSPOT_NO_AUTH = "hotspot_no_auth";
 
     private Socks5Server socks5Server;
     private HttpProxyServer httpProxyServer;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
+    private volatile boolean userStopped = false;
 
     public static String getOrCreateToken(Context ctx) {
         SharedPreferences prefs = ctx.getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
         String token = prefs.getString(TunnelStats.KEY_TOKEN, null);
         if (token == null || token.trim().isEmpty()) {
             token = generateRandomToken();
-            prefs.edit().putString(TunnelStats.KEY_TOKEN, token).apply();
+            prefs.edit().putString(TunnelStats.KEY_TOKEN, token).commit();
         }
         TunnelStats.currentToken = token;
         return token;
@@ -45,7 +55,7 @@ public final class TunnelService extends Service {
     public static void saveToken(Context ctx, String token) {
         if (token == null || token.trim().isEmpty()) return;
         SharedPreferences prefs = ctx.getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().putString(TunnelStats.KEY_TOKEN, token.trim()).apply();
+        prefs.edit().putString(TunnelStats.KEY_TOKEN, token.trim()).commit();
         TunnelStats.currentToken = token.trim();
     }
 
@@ -68,14 +78,30 @@ public final class TunnelService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_START;
+
         if (ACTION_STOP.equals(action)) {
+            userStopped = true;
             setRunningDesired(false);
+            cancelWatchdogAlarms();
             stopTunnelServers();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
 
+        if (ACTION_UPDATE_CONFIG.equals(action) && intent != null) {
+            if (intent.hasExtra(EXTRA_HOTSPOT_NO_AUTH)) {
+                boolean allow = intent.getBooleanExtra(EXTRA_HOTSPOT_NO_AUTH, true);
+                TunnelStats.hotspotNoAuth.set(allow);
+                getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE)
+                        .edit().putBoolean(TunnelStats.KEY_HOTSPOT_NO_AUTH, allow).commit();
+            }
+            if (TunnelStats.running.get()) {
+                return START_STICKY;
+            }
+        }
+
+        userStopped = false;
         String suppliedToken = intent != null ? intent.getStringExtra(EXTRA_TOKEN) : null;
         if (suppliedToken != null && !suppliedToken.trim().isEmpty()) {
             boolean tokenChanged = !suppliedToken.trim().equals(TunnelStats.currentToken);
@@ -100,8 +126,78 @@ public final class TunnelService extends Service {
         if (!TunnelStats.running.get()) {
             startTunnelServers(token);
         }
+        scheduleKeepAliveAlarm();
 
         return START_STICKY;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // Samsung One UI may attempt to stop services on Recents swipe; immediately schedule resurrection
+        if (!userStopped && isRunningDesired()) {
+            Log.i(TAG, "Task removed; ensuring TunnelService stays alive");
+            scheduleImmediateRestart();
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        stopTunnelServers();
+        if (!userStopped && isRunningDesired()) {
+            Log.w(TAG, "TunnelService destroyed unexpectedly by system; scheduling immediate restart");
+            scheduleImmediateRestart();
+        }
+        super.onDestroy();
+    }
+
+    private void scheduleKeepAliveAlarm() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am == null) return;
+            Intent i = new Intent(this, BootReceiver.class);
+            i.setAction(ACTION_KEEPALIVE_BROADCAST);
+            PendingIntent pi = PendingIntent.getBroadcast(
+                    this, REQ_KEEPALIVE, i,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            long triggerAt = SystemClock.elapsedRealtime() + KEEPALIVE_INTERVAL_MS;
+            am.setInexactRepeating(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, KEEPALIVE_INTERVAL_MS, pi);
+        } catch (Exception e) {
+            Log.w(TAG, "KeepAlive alarm warning: " + e.getMessage());
+        }
+    }
+
+    private void scheduleImmediateRestart() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am == null) return;
+            Intent i = new Intent(this, BootReceiver.class);
+            i.setAction(ACTION_RESTART_BROADCAST);
+            PendingIntent pi = PendingIntent.getBroadcast(
+                    this, REQ_RESTART, i,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            long triggerAt = SystemClock.elapsedRealtime() + 2000L;
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+        } catch (Exception e) {
+            Log.w(TAG, "Restart alarm warning: " + e.getMessage());
+        }
+    }
+
+    private void cancelWatchdogAlarms() {
+        try {
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am == null) return;
+            Intent k = new Intent(this, BootReceiver.class);
+            k.setAction(ACTION_KEEPALIVE_BROADCAST);
+            am.cancel(PendingIntent.getBroadcast(this, REQ_KEEPALIVE, k,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+
+            Intent r = new Intent(this, BootReceiver.class);
+            r.setAction(ACTION_RESTART_BROADCAST);
+            am.cancel(PendingIntent.getBroadcast(this, REQ_RESTART, r,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        } catch (Exception ignored) {
+        }
     }
 
     private void startTunnelServers(String token) {
@@ -175,9 +271,14 @@ public final class TunnelService extends Service {
         }
     }
 
+    private boolean isRunningDesired() {
+        SharedPreferences prefs = getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
+        return prefs.getBoolean(TunnelStats.KEY_RUNNING_DESIRED, true);
+    }
+
     private void setRunningDesired(boolean desired) {
         SharedPreferences prefs = getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().putBoolean(TunnelStats.KEY_RUNNING_DESIRED, desired).apply();
+        prefs.edit().putBoolean(TunnelStats.KEY_RUNNING_DESIRED, desired).commit();
     }
 
     private void createNotificationChannel() {
@@ -213,12 +314,6 @@ public final class TunnelService extends Service {
                 .addAction(new Notification.Action.Builder(
                         null, "Durdur", stopPi).build())
                 .build();
-    }
-
-    @Override
-    public void onDestroy() {
-        stopTunnelServers();
-        super.onDestroy();
     }
 
     @Override

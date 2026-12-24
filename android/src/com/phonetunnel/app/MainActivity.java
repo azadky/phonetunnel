@@ -25,7 +25,16 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
     private TextView statusBadge;
@@ -35,12 +44,16 @@ public final class MainActivity extends Activity {
     private Button toggleBtn;
     private Button batteryBtn;
 
+    private volatile boolean serviceRunning = false;
+    private String currentToken = "";
+
+    private final ExecutorService bg = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refreshTask = new Runnable() {
         @Override
         public void run() {
-            updateUi();
-            handler.postDelayed(this, 1000);
+            pollServiceHealth();
+            handler.postDelayed(this, 1200);
         }
     };
 
@@ -54,9 +67,9 @@ public final class MainActivity extends Activity {
             }
         }
 
-        TunnelService.getOrCreateToken(this);
+        currentToken = TunnelService.getOrCreateToken(this);
         buildLayout();
-        updateUi();
+        pollServiceHealth();
     }
 
     private void buildLayout() {
@@ -100,14 +113,14 @@ public final class MainActivity extends Activity {
         toggleBtn.setLayoutParams(btnLp);
         toggleBtn.setOnClickListener(v -> {
             Intent svc = new Intent(this, TunnelService.class);
-            if (TunnelStats.running.get()) {
+            if (serviceRunning) {
                 svc.setAction(TunnelService.ACTION_STOP);
                 startService(svc);
             } else {
                 svc.setAction(TunnelService.ACTION_START);
                 startForegroundService(svc);
             }
-            handler.postDelayed(this::updateUi, 300);
+            handler.postDelayed(this::pollServiceHealth, 400);
         });
         root.addView(toggleBtn);
 
@@ -117,20 +130,20 @@ public final class MainActivity extends Activity {
         tokenView.setOnClickListener(v -> {
             ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("PhoneTunnel Token", TunnelStats.currentToken));
+                cm.setPrimaryClip(ClipData.newPlainText("PhoneTunnel Token", currentToken));
                 Toast.makeText(this, "Token kopyalandı", Toast.LENGTH_SHORT).show();
             }
         });
 
         SharedPreferences prefs = getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
         Switch bootSwitch = new Switch(this);
-        bootSwitch.setText("Telefon açıldığında otomatik başlat");
+        bootSwitch.setText("Telefon / Hotspot açıldığında otomatik başlat");
         bootSwitch.setTextColor(Color.WHITE);
         bootSwitch.setTextSize(14);
         bootSwitch.setPadding(dp(4), dp(16), dp(4), dp(8));
         bootSwitch.setChecked(prefs.getBoolean(TunnelStats.KEY_AUTO_START, true));
         bootSwitch.setOnCheckedChangeListener((b, checked) ->
-                prefs.edit().putBoolean(TunnelStats.KEY_AUTO_START, checked).apply());
+                prefs.edit().putBoolean(TunnelStats.KEY_AUTO_START, checked).commit());
         root.addView(bootSwitch);
 
         Switch hotspotNoAuthSwitch = new Switch(this);
@@ -139,11 +152,16 @@ public final class MainActivity extends Activity {
         hotspotNoAuthSwitch.setTextSize(14);
         hotspotNoAuthSwitch.setPadding(dp(4), dp(8), dp(4), dp(8));
         boolean noAuthEnabled = prefs.getBoolean(TunnelStats.KEY_HOTSPOT_NO_AUTH, true);
-        TunnelStats.hotspotNoAuth.set(noAuthEnabled);
         hotspotNoAuthSwitch.setChecked(noAuthEnabled);
         hotspotNoAuthSwitch.setOnCheckedChangeListener((b, checked) -> {
-            TunnelStats.hotspotNoAuth.set(checked);
-            prefs.edit().putBoolean(TunnelStats.KEY_HOTSPOT_NO_AUTH, checked).apply();
+            prefs.edit().putBoolean(TunnelStats.KEY_HOTSPOT_NO_AUTH, checked).commit();
+            Intent cfg = new Intent(this, TunnelService.class);
+            cfg.setAction(TunnelService.ACTION_UPDATE_CONFIG);
+            cfg.putExtra(TunnelService.EXTRA_HOTSPOT_NO_AUTH, checked);
+            try {
+                startService(cfg);
+            } catch (Exception ignored) {
+            }
         });
         root.addView(hotspotNoAuthSwitch);
 
@@ -164,6 +182,100 @@ public final class MainActivity extends Activity {
         root.addView(batteryBtn);
 
         setContentView(scroll);
+    }
+
+    private void pollServiceHealth() {
+        bg.execute(() -> {
+            JSONObject health = null;
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL("http://127.0.0.1:" + TunnelStats.DEFAULT_HTTP_PORT + "/health");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(600);
+                conn.setReadTimeout(800);
+                conn.setRequestProperty("X-Tunnel-Token", currentToken);
+                if (conn.getResponseCode() == 200) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    health = new JSONObject(sb.toString());
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+
+            final JSONObject result = health;
+            handler.post(() -> updateUi(result));
+        });
+    }
+
+    private void updateUi(JSONObject health) {
+        boolean isRunning = (health != null);
+        serviceRunning = isRunning;
+
+        if (isRunning) {
+            statusBadge.setText("● AKTİF — TÜNEL ÇALIŞIYOR (AYRI SERVİS)");
+            statusBadge.setTextColor(Color.parseColor("#00D4AA"));
+            statusBadge.setBackground(roundRect("#0F2D27", 10));
+            toggleBtn.setText("Tüneli Durdur");
+            toggleBtn.setBackground(roundRect("#F85149", 10));
+            toggleBtn.setTextColor(Color.WHITE);
+
+            int tcp = health.optInt("active_tcp", 0);
+            int udp = health.optInt("active_udp", 0);
+            long total = health.optLong("total_conns", 0);
+            long tx = health.optLong("bytes_tx", 0);
+            long rx = health.optLong("bytes_rx", 0);
+            long up = health.optLong("uptime_sec", 0);
+            statsView.setText("Aktif TCP  : " + tcp
+                    + "\nAktif UDP  : " + udp
+                    + "\nToplam Bağ.: " + total
+                    + "\nGönderilen : " + TunnelStats.formatBytes(tx)
+                    + "\nİndirilen  : " + TunnelStats.formatBytes(rx)
+                    + "\nÇalışma    : " + up + " sn");
+        } else {
+            statusBadge.setText("○ DURDURULDU");
+            statusBadge.setTextColor(Color.parseColor("#F0883E"));
+            statusBadge.setBackground(roundRect("#2B1F14", 10));
+            toggleBtn.setText("Tüneli Başlat");
+            toggleBtn.setBackground(roundRect("#00D4AA", 10));
+            toggleBtn.setTextColor(Color.parseColor("#0E1117"));
+            statsView.setText("Servis kapalı. Başlatmak için yukarıdaki butona dokunun.");
+        }
+
+        List<String> ips = TunnelStats.getLocalIpv4Addresses();
+        if (ips.isEmpty()) {
+            ipView.setText("Aktif IPv4 arayüzü bulunamadı");
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < ips.size(); i++) {
+                if (i > 0) sb.append("\n");
+                sb.append(ips.get(i));
+            }
+            ipView.setText(sb.toString());
+        }
+
+        String hotspotIp = "192.168.43.1";
+        for (String entry : ips) {
+            if (entry.startsWith("swlan") || entry.startsWith("ap")) {
+                int idx = entry.indexOf(':');
+                if (idx > 0) hotspotIp = entry.substring(idx + 1).trim();
+            }
+        }
+        tokenView.setText("Diğer Telefon Wi-Fi Proxy:\n  Sunucu   : " + hotspotIp
+                + "\n  Port     : " + TunnelStats.DEFAULT_HTTP_PORT
+                + "\n\nSOCKS5 Port: " + TunnelStats.DEFAULT_SOCKS_PORT
+                + "\nKullanıcı  : " + TunnelStats.DEFAULT_USERNAME
+                + "\nToken      : " + currentToken);
+
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+            batteryBtn.setText("✓ Pil Kısıtlaması Kaldırıldı (Sürekli Çalışma Hazır)");
+            batteryBtn.setEnabled(false);
+        }
     }
 
     private TextView makeCard(LinearLayout parent, String header) {
@@ -194,70 +306,6 @@ public final class MainActivity extends Activity {
         return body;
     }
 
-    private void updateUi() {
-        boolean isRunning = TunnelStats.running.get();
-        if (isRunning) {
-            statusBadge.setText("● AKTİF — TÜNEL ÇALIŞIYOR");
-            statusBadge.setTextColor(Color.parseColor("#00D4AA"));
-            statusBadge.setBackground(roundRect("#0F2D27", 10));
-            toggleBtn.setText("Tüneli Durdur");
-            toggleBtn.setBackground(roundRect("#F85149", 10));
-            toggleBtn.setTextColor(Color.WHITE);
-        } else {
-            statusBadge.setText("○ DURDURULDU");
-            statusBadge.setTextColor(Color.parseColor("#F0883E"));
-            statusBadge.setBackground(roundRect("#2B1F14", 10));
-            toggleBtn.setText("Tüneli Başlat");
-            toggleBtn.setBackground(roundRect("#00D4AA", 10));
-            toggleBtn.setTextColor(Color.parseColor("#0E1117"));
-        }
-
-        long uptimeSec = isRunning && TunnelStats.startTimeMs.get() > 0
-                ? (System.currentTimeMillis() - TunnelStats.startTimeMs.get()) / 1000L
-                : 0;
-        String stats = "Aktif TCP  : " + TunnelStats.activeTcp.get()
-                + "\nAktif UDP  : " + TunnelStats.activeUdp.get()
-                + "\nToplam Bağ.: " + TunnelStats.totalConnections.get()
-                + "\nGönderilen : " + TunnelStats.formatBytes(TunnelStats.bytesTx.get())
-                + "\nİndirilen  : " + TunnelStats.formatBytes(TunnelStats.bytesRx.get())
-                + "\nÇalışma    : " + uptimeSec + " sn";
-        if (TunnelStats.lastError != null && !TunnelStats.lastError.isEmpty()) {
-            stats += "\nSon Hata   : " + TunnelStats.lastError;
-        }
-        statsView.setText(stats);
-
-        List<String> ips = TunnelStats.getLocalIpv4Addresses();
-        if (ips.isEmpty()) {
-            ipView.setText("Aktif IPv4 arayüzü bulunamadı");
-        } else {
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < ips.size(); i++) {
-                if (i > 0) sb.append("\n");
-                sb.append(ips.get(i));
-            }
-            ipView.setText(sb.toString());
-        }
-
-        String hotspotIp = "192.168.43.1";
-        for (String entry : ips) {
-            if (entry.startsWith("swlan") || entry.startsWith("ap")) {
-                int idx = entry.indexOf(':');
-                if (idx > 0) hotspotIp = entry.substring(idx + 1).trim();
-            }
-        }
-        tokenView.setText("Diğer Telefon Wi-Fi Proxy:\n  Sunucu   : " + hotspotIp
-                + "\n  Port     : " + TunnelStats.DEFAULT_HTTP_PORT
-                + "\n\nSOCKS5 Port: " + TunnelStats.DEFAULT_SOCKS_PORT
-                + "\nKullanıcı  : " + TunnelStats.DEFAULT_USERNAME
-                + "\nToken      : " + TunnelStats.currentToken);
-
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
-            batteryBtn.setText("✓ Pil Kısıtlaması Kaldırıldı (Sürekli Çalışma Hazır)");
-            batteryBtn.setEnabled(false);
-        }
-    }
-
     private GradientDrawable roundRect(String hex, int radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(Color.parseColor(hex));
@@ -279,5 +327,11 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         handler.removeCallbacks(refreshTask);
+    }
+
+    @Override
+    protected void onDestroy() {
+        bg.shutdownNow();
+        super.onDestroy();
     }
 }
