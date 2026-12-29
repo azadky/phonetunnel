@@ -83,6 +83,9 @@ public final class TunnelStats {
                 String n = nif.getName().toLowerCase(Locale.US);
                 boolean isTetherIface = n.startsWith("swlan")
                         || n.startsWith("ap")
+                        || n.startsWith("softap")
+                        || n.startsWith("wlan1")
+                        || n.startsWith("wlan2")
                         || n.startsWith("rndis")
                         || n.startsWith("usb")
                         || n.startsWith("bt-pan");

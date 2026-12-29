@@ -18,6 +18,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -72,12 +73,36 @@ public final class MainActivity extends Activity {
     private void buildLayout() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.parseColor("#0E1117"));
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(20);
-        root.setPadding(pad, dp(42), pad, pad);
+        final int padH = dp(18);
+        final int padTop = dp(24);
+        final int padBottom = dp(32);
+        root.setPadding(padH, padTop, padH, padBottom);
         scroll.addView(root);
+
+        // Properly inset for Android 15/16/17 edge-to-edge status & bottom navigation bars
+        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                root.setPadding(
+                        padH + bars.left,
+                        dp(16) + bars.top,
+                        padH + bars.right,
+                        dp(28) + bars.bottom);
+            } else {
+                @SuppressWarnings("deprecation")
+                int top = insets.getSystemWindowInsetTop();
+                @SuppressWarnings("deprecation")
+                int bottom = insets.getSystemWindowInsetBottom();
+                root.setPadding(padH, dp(16) + top, padH, dp(28) + bottom);
+            }
+            return insets;
+        });
 
         TextView title = new TextView(this);
         title.setText("PhoneTunnel");
@@ -159,17 +184,23 @@ public final class MainActivity extends Activity {
 
         batteryBtn = new Button(this);
         batteryBtn.setAllCaps(false);
-        batteryBtn.setText("Pil Ayarını 'Kısıtlanmamış' Yap (Sürekli Çalışma)");
+        batteryBtn.setText("Pil Kısıtlamasını Kaldır (Sürekli Çalışma)");
         batteryBtn.setTextColor(Color.WHITE);
+        batteryBtn.setTextSize(14);
+        batteryBtn.setSingleLine(false);
+        batteryBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
+        batteryBtn.setMinimumHeight(dp(48));
         batteryBtn.setBackground(roundRect("#1F2937", 10));
         LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
-        batLp.topMargin = dp(12);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        batLp.topMargin = dp(14);
+        batLp.bottomMargin = dp(8);
         batteryBtn.setLayoutParams(batLp);
         batteryBtn.setOnClickListener(v -> openBatteryOptimizationSettings());
         root.addView(batteryBtn);
 
         setContentView(scroll);
+        scroll.requestApplyInsets();
     }
 
     private void openBatteryOptimizationSettings() {
@@ -243,12 +274,12 @@ public final class MainActivity extends Activity {
 
         String hotspotIp = "192.168.43.1";
         for (String entry : ips) {
-            if (entry.startsWith("swlan") || entry.startsWith("ap")) {
+            if (entry.startsWith("swlan") || entry.startsWith("ap") || entry.startsWith("softap") || entry.startsWith("wlan1")) {
                 int idx = entry.indexOf(':');
                 if (idx > 0) hotspotIp = entry.substring(idx + 1).trim();
             }
         }
-        tokenView.setText("Diğer Telefon Wi-Fi Proxy:\n  Sunucu   : " + hotspotIp
+        tokenView.setText("Diğer Telefon / iPhone Wi-Fi Proxy:\n  Sunucu   : " + hotspotIp
                 + "\n  Port     : " + TunnelStats.DEFAULT_HTTP_PORT
                 + "\n\nSOCKS5 Port: " + TunnelStats.DEFAULT_SOCKS_PORT
                 + "\nKullanıcı  : " + TunnelStats.DEFAULT_USERNAME
@@ -256,10 +287,10 @@ public final class MainActivity extends Activity {
 
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
-            batteryBtn.setText("✓ Pil Kısıtlaması Kaldırıldı (Sürekli Çalışma Hazır)");
+            batteryBtn.setText("✓ Pil Kısıtlaması Kaldırıldı (Hazır)");
             batteryBtn.setEnabled(false);
         } else {
-            batteryBtn.setText("Pil Ayarını 'Kısıtlanmamış' Yap (Sürekli Çalışma)");
+            batteryBtn.setText("Pil Kısıtlamasını Kaldır (Sürekli Çalışma)");
             batteryBtn.setEnabled(true);
         }
     }
