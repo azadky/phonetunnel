@@ -2,10 +2,12 @@ package com.phonetunnel.app;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -28,6 +30,7 @@ public final class TunnelStats {
     public static final AtomicLong bytesTx = new AtomicLong(0);
     public static final AtomicLong bytesRx = new AtomicLong(0);
     public static final AtomicLong startTimeMs = new AtomicLong(0);
+    public static final AtomicLong lastActivityMs = new AtomicLong(0);
     public static volatile String currentToken = "";
     public static volatile String lastError = "";
 
@@ -37,8 +40,14 @@ public final class TunnelStats {
         totalConnections.set(0);
         bytesTx.set(0);
         bytesRx.set(0);
-        startTimeMs.set(System.currentTimeMillis());
+        long now = System.currentTimeMillis();
+        startTimeMs.set(now);
+        lastActivityMs.set(now);
         lastError = "";
+    }
+
+    public static void touchActivity() {
+        lastActivityMs.set(System.currentTimeMillis());
     }
 
     public static List<String> getLocalIpv4Addresses() {
@@ -58,8 +67,64 @@ public final class TunnelStats {
         return out;
     }
 
-    public static boolean isPrivateClient(InetAddress addr) {
-        return addr != null && (addr.isLoopbackAddress() || addr.isSiteLocalAddress() || addr.isLinkLocalAddress());
+    /**
+     * Returns true ONLY if clientAddr is loopback OR belongs to the subnet of an active
+     * Hotspot / USB-tether interface (swlan*, ap*, rndis*, usb*), NOT public/hotel Wi-Fi (wlan0).
+     */
+    public static boolean isHotspotOrLoopbackClient(InetAddress clientAddr) {
+        if (clientAddr == null) return false;
+        if (clientAddr.isLoopbackAddress()) return true;
+        if (!(clientAddr instanceof Inet4Address)) return false;
+
+        int clientInt = ipv4ToInt(clientAddr.getAddress());
+        try {
+            for (NetworkInterface nif : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String n = nif.getName().toLowerCase(Locale.US);
+                boolean isTetherIface = n.startsWith("swlan")
+                        || n.startsWith("ap")
+                        || n.startsWith("rndis")
+                        || n.startsWith("usb")
+                        || n.startsWith("bt-pan");
+                if (!isTetherIface) continue;
+
+                for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                    InetAddress a = ia.getAddress();
+                    if (!(a instanceof Inet4Address)) continue;
+                    int prefix = ia.getNetworkPrefixLength();
+                    if (prefix <= 0 || prefix > 32) continue;
+                    int mask = prefix == 32 ? 0xFFFFFFFF : (~0 << (32 - prefix));
+                    int ifaceInt = ipv4ToInt(a.getAddress());
+                    if ((clientInt & mask) == (ifaceInt & mask)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    /** Blocks SSRF targets on the phone itself (loopback / unspecified / link-local). */
+    public static boolean isBlockedTarget(InetAddress target) {
+        if (target == null) return true;
+        return target.isLoopbackAddress() || target.isAnyLocalAddress() || target.isLinkLocalAddress();
+    }
+
+    /** Prefer IPv4 address when resolving hostnames on IPv4-only mobile carriers. */
+    public static InetAddress resolvePreferIPv4(String host) throws java.net.UnknownHostException {
+        InetAddress[] all = InetAddress.getAllByName(host);
+        for (InetAddress a : all) {
+            if (a instanceof Inet4Address) return a;
+        }
+        return all[0];
+    }
+
+    private static int ipv4ToInt(byte[] b) {
+        return ((b[0] & 0xFF) << 24)
+                | ((b[1] & 0xFF) << 16)
+                | ((b[2] & 0xFF) << 8)
+                | (b[3] & 0xFF);
     }
 
     public static String formatBytes(long bytes) {

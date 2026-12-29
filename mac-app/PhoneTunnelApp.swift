@@ -9,6 +9,13 @@ struct UpstreamInfo: Decodable {
     let hotspot_ip: String?
 }
 
+struct DiagnosticPayload: Decodable {
+    let last_usb_err: String?
+    let last_hotspot_ip: String?
+    let last_hotspot_err: String?
+    let summary: String?
+}
+
 struct PhoneHealthInfo: Decodable {
     let status: String
     let active_tcp: Int
@@ -24,11 +31,13 @@ struct TunnelStatusPayload: Decodable {
     let status: String
     let upstream: UpstreamInfo
     let phone_health: PhoneHealthInfo?
+    let diagnostic: DiagnosticPayload?
     let local_socks_tcp: Int64
     let local_socks_udp: Int64
     let local_http: Int64
     let tun_enabled: Bool
     let tun_interface: String?
+    let routes_attached: Bool?
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -56,6 +65,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastKnownTun: Bool = false
     private var cachedPublicIP: String = "Kontrol ediliyor..."
     private var isCheckingIP = false
+    private var isTransitioning = false
+    private var helperReady = false
+
+    private let vpnCtlPath = "/usr/local/libexec/phonetunnel/vpn-ctl"
+    private let vpnCoreInstalledPath = "/usr/local/libexec/phonetunnel/phonetunnel-core"
 
     private let directSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -87,43 +101,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .appendingPathComponent("scripts/install-vpn-helper.sh")
     }
 
-    private let vpnCtlPath = "/usr/local/libexec/phonetunnel/vpn-ctl"
-    private let vpnCoreInstalledPath = "/usr/local/libexec/phonetunnel/phonetunnel-core"
-
-    private var vpnCoreUpToDate: Bool {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: vpnCoreInstalledPath),
-              let a = try? fm.attributesOfItem(atPath: vpnCoreInstalledPath),
-              let b = try? fm.attributesOfItem(atPath: coreBinaryPath),
-              let sizeA = a[.size] as? NSNumber,
-              let sizeB = b[.size] as? NSNumber,
-              sizeA == sizeB else {
-            return false
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/cmp")
-        p.arguments = ["-s", vpnCoreInstalledPath, coreBinaryPath]
-        try? p.run()
-        p.waitUntilExit()
-        return p.terminationStatus == 0
-    }
-
-    private var hasPasswordlessVpnHelper: Bool {
-        guard FileManager.default.isExecutableFile(atPath: vpnCtlPath), vpnCoreUpToDate else { return false }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        p.arguments = ["-n", vpnCtlPath, "status"]
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
-        do {
-            try p.run()
-            p.waitUntilExit()
-            return p.terminationStatus == 0
-        } catch {
-            return false
-        }
-    }
-
     private var adbPath: String {
         let candidates = [
             "\(NSHomeDirectory())/Library/Android/sdk/platform-tools/adb",
@@ -150,8 +127,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         "\(NSHomeDirectory())/Library/LaunchAgents/com.phonetunnel.app.plist"
     }
 
+    private func checkVpnHelperAsync(completion: @escaping (Bool) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            guard fm.isExecutableFile(atPath: self.vpnCtlPath),
+                  fm.fileExists(atPath: self.vpnCoreInstalledPath) else {
+                DispatchQueue.main.async {
+                    self.helperReady = false
+                    completion(false)
+                }
+                return
+            }
+            let cmp = Process()
+            cmp.executableURL = URL(fileURLWithPath: "/usr/bin/cmp")
+            cmp.arguments = ["-s", self.vpnCoreInstalledPath, self.coreBinaryPath]
+            try? cmp.run()
+            cmp.waitUntilExit()
+            guard cmp.terminationStatus == 0 else {
+                DispatchQueue.main.async {
+                    self.helperReady = false
+                    completion(false)
+                }
+                return
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            p.arguments = ["-n", self.vpnCtlPath, "status"]
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            var ok = false
+            do {
+                try p.run()
+                p.waitUntilExit()
+                ok = (p.terminationStatus == 0)
+            } catch {}
+            DispatchQueue.main.async {
+                self.helperReady = ok
+                completion(ok)
+            }
+        }
+    }
+
+    private func isVpnDaemonInstalled() -> Bool {
+        FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.phonetunnel.vpn.plist")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Prevent duplicate instances
         if let bundleId = Bundle.main.bundleIdentifier {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
             if running.count > 1 {
@@ -167,14 +188,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupWindow()
         showWindow()
 
-        // Check if already running (e.g. VPN LaunchDaemon or previous instance); if not, start Proxy mode immediately!
-        fetchStatus { [weak self] payload in
+        checkVpnHelperAsync { [weak self] ready in
+            self?.vpnButton.title = ready
+                ? "Tam Sistem VPN Başlat (Tüm Uygulamalar — Tek Tık)"
+                : "Tam Sistem VPN Başlat (İlk Sefer / Güncelleme İzni)"
+        }
+
+        // Probe status (with brief retry so we never steal ports from LaunchDaemon starting at login!)
+        fetchStatusWithRetry(attempts: 3) { [weak self] payload in
             guard let self = self else { return }
             if let p = payload {
                 self.updateUI(with: p)
-                self.refreshPublicIP()
-            } else {
+                if p.upstream.mode != "none" {
+                    self.refreshPublicIP(useDirect: p.tun_enabled)
+                }
+            } else if !self.isVpnDaemonInstalled() {
                 self.startProxyMode()
+            } else {
+                self.updateUI(with: nil)
             }
         }
 
@@ -190,11 +221,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
-        stopLocalProxyProcess()
+        stopLocalProxyProcessSync()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // Hide to Menu Bar instead of quitting so tunnel stays running continuously
         window.orderOut(nil)
         return false
     }
@@ -240,14 +270,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func setupWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 470, height: 420)
+        let rect = NSRect(x: 0, y: 0, width: 490, height: 435)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "PhoneTunnel — Mac ↔ Samsung İnternet Tüneli"
+        window.title = "PhoneTunnel v1.2 — Mac ↔ Samsung İnternet Tüneli"
         window.delegate = self
         window.center()
         window.isReleasedWhenClosed = false
@@ -259,80 +289,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.contentView = root
 
         let title = makeLabel("PhoneTunnel", size: 22, bold: true, color: .white)
-        title.frame = NSRect(x: 24, y: 368, width: 300, height: 30)
+        title.frame = NSRect(x: 24, y: 383, width: 300, height: 30)
         root.addSubview(title)
 
         let sub = makeLabel("USB & Hotspot Otomatik Geçişli İnternet Tüneli", size: 12, bold: false, color: NSColor(calibratedWhite: 0.65, alpha: 1))
-        sub.frame = NSRect(x: 24, y: 348, width: 420, height: 18)
+        sub.frame = NSRect(x: 24, y: 363, width: 440, height: 18)
         root.addSubview(sub)
 
-        badgeLabel = makeLabel("● BAŞLATILIYOR...", size: 13, bold: true, color: NSColor(calibratedRed: 0.0, green: 0.85, blue: 0.68, alpha: 1))
+        badgeLabel = makeLabel("● BAŞLATILIYOR...", size: 12.5, bold: true, color: NSColor(calibratedRed: 0.0, green: 0.85, blue: 0.68, alpha: 1))
         badgeLabel.wantsLayer = true
         badgeLabel.layer?.cornerRadius = 8
         badgeLabel.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.20, blue: 0.17, alpha: 1).cgColor
         badgeLabel.alignment = .center
-        badgeLabel.frame = NSRect(x: 24, y: 306, width: 422, height: 30)
+        badgeLabel.frame = NSRect(x: 24, y: 320, width: 442, height: 30)
         root.addSubview(badgeLabel)
 
-        // Info card
-        let card = NSView(frame: NSRect(x: 24, y: 158, width: 422, height: 136))
+        let card = NSView(frame: NSRect(x: 24, y: 162, width: 442, height: 146))
         card.wantsLayer = true
         card.layer?.cornerRadius = 10
         card.layer?.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.12, blue: 0.16, alpha: 1).cgColor
         root.addSubview(card)
 
         modeDetailLabel = makeLabel("Bağlantı Modu : Kontrol ediliyor...", size: 12, bold: false, color: .white, mono: true)
-        modeDetailLabel.frame = NSRect(x: 14, y: 102, width: 394, height: 22)
+        modeDetailLabel.frame = NSRect(x: 14, y: 112, width: 414, height: 22)
         card.addSubview(modeDetailLabel)
 
         ipLabel = makeLabel("Çıkış IP      : Kontrol ediliyor...", size: 12, bold: true, color: NSColor(calibratedRed: 0.35, green: 0.78, blue: 1.0, alpha: 1), mono: true)
-        ipLabel.frame = NSRect(x: 14, y: 78, width: 394, height: 22)
+        ipLabel.frame = NSRect(x: 14, y: 88, width: 414, height: 22)
         card.addSubview(ipLabel)
 
         statsLabel = makeLabel("Trafik        : —\nArayüzler     : —", size: 11.5, bold: false, color: NSColor(calibratedWhite: 0.82, alpha: 1), mono: true)
-        statsLabel.maximumNumberOfLines = 4
-        statsLabel.frame = NSRect(x: 14, y: 10, width: 394, height: 64)
+        statsLabel.maximumNumberOfLines = 5
+        statsLabel.frame = NSRect(x: 14, y: 8, width: 414, height: 76)
         card.addSubview(statsLabel)
 
-        // Action buttons
-        let vpnTitle = hasPasswordlessVpnHelper
-            ? "Tam Sistem VPN Başlat (Tüm Uygulamalar — Tek Tık)"
-            : "Tam Sistem VPN Başlat (İlk Sefer Yönetici İzni)"
-        vpnButton = makeButton(vpnTitle, action: #selector(startVPNClicked))
-        vpnButton.frame = NSRect(x: 24, y: 108, width: 422, height: 36)
+        vpnButton = makeButton("Tam Sistem VPN Başlat (Tüm Uygulamalar)", action: #selector(startVPNClicked))
+        vpnButton.frame = NSRect(x: 24, y: 112, width: 442, height: 36)
         vpnButton.bezelColor = NSColor(calibratedRed: 0.0, green: 0.65, blue: 0.52, alpha: 1)
         root.addSubview(vpnButton)
 
         proxyButton = makeButton("Sistem Proxy Başlat (Şifresiz)", action: #selector(startProxyClicked))
-        proxyButton.frame = NSRect(x: 24, y: 64, width: 205, height: 34)
+        proxyButton.frame = NSRect(x: 24, y: 68, width: 215, height: 34)
         root.addSubview(proxyButton)
 
         stopButton = makeButton("Tüneli Durdur", action: #selector(stopClicked))
-        stopButton.frame = NSRect(x: 241, y: 64, width: 205, height: 34)
+        stopButton.frame = NSRect(x: 251, y: 68, width: 215, height: 34)
         root.addSubview(stopButton)
 
         ipButton = makeButton("Çıkış IP Kontrol Et", action: #selector(checkIPClicked))
-        ipButton.frame = NSRect(x: 24, y: 22, width: 205, height: 30)
+        ipButton.frame = NSRect(x: 24, y: 26, width: 215, height: 30)
         root.addSubview(ipButton)
 
         let wakeBtn = makeButton("Telefonu Uyandır (ADB)", action: #selector(wakeAndroidClicked))
-        wakeBtn.frame = NSRect(x: 241, y: 22, width: 205, height: 30)
+        wakeBtn.frame = NSRect(x: 251, y: 26, width: 215, height: 30)
         root.addSubview(wakeBtn)
 
-        logLabel = makeLabel("Pencereyi kapatsanız bile üst menü çubuğunda sürekli çalışır.", size: 10.5, bold: false, color: NSColor(calibratedWhite: 0.5, alpha: 1))
+        logLabel = makeLabel("Pencereyi kapatsanız bile üst menü çubuğunda sürekli çalışır.", size: 10.5, bold: false, color: NSColor(calibratedWhite: 0.55, alpha: 1))
         logLabel.alignment = .center
-        logLabel.frame = NSRect(x: 24, y: 4, width: 422, height: 14)
+        logLabel.frame = NSRect(x: 24, y: 6, width: 442, height: 14)
         root.addSubview(logLabel)
+    }
+
+    private func setTransitioning(_ busy: Bool) {
+        isTransitioning = busy
+        vpnButton.isEnabled = !busy
+        proxyButton.isEnabled = !busy
+        stopButton.isEnabled = !busy
     }
 
     private func makeLabel(_ text: String, size: CGFloat, bold: Bool, color: NSColor, mono: Bool = false) -> NSTextField {
         let l = NSTextField(labelWithString: text)
         l.textColor = color
-        if mono {
-            l.font = NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
-        } else {
-            l.font = bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size)
-        }
+        l.font = mono
+            ? NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
+            : (bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size))
         return l
     }
 
@@ -348,18 +378,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func startProxyClicked() {
-        // If root VPN is running, stop it first
+        guard !isTransitioning else { return }
+        setTransitioning(true)
         if lastKnownTun {
             stopRootVPN { [weak self] in
                 self?.startProxyMode()
+                self?.setTransitioning(false)
             }
         } else {
             startProxyMode()
+            setTransitioning(false)
         }
     }
 
     private func startProxyMode() {
-        stopLocalProxyProcess()
+        stopLocalProxyProcessSync()
         setBadge("● SİSTEM PROXY BAŞLATILIYOR...", active: false)
 
         let proc = Process()
@@ -381,9 +414,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         do {
             try proc.run()
             proxyProcess = proc
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 self?.pollStatus()
-                self?.refreshPublicIP()
             }
         } catch {
             setBadge("✗ BAŞLATILAMADI: \(error.localizedDescription)", active: false)
@@ -391,60 +423,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func startVPNClicked() {
-        stopLocalProxyProcess()
-        runShell("/usr/bin/pkill", ["-TERM", "-f", "phonetunnel-core.*--system-proxy=true"])
+        guard !isTransitioning else { return }
+        setTransitioning(true)
+        setBadge("● TAM SİSTEM VPN BAŞLATILIYOR...", active: false)
 
-        if hasPasswordlessVpnHelper {
-            setBadge("● TAM SİSTEM VPN BAŞLATILIYOR...", active: false)
-            DispatchQueue.global().async {
-                self.runShell("/usr/bin/sudo", ["-n", self.vpnCtlPath, "start"])
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                    self.pollStatus()
-                    self.refreshPublicIP()
-                }
-            }
-            return
-        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.stopLocalProxyProcessSync()
+            self.runShell("/usr/bin/pkill", ["-TERM", "-f", "phonetunnel-core.*--system-proxy=true"])
 
-        setBadge("● YÖNETİCİ İZNİ İSTENİYOR (YALNIZCA 1 KEZ)...", active: false)
-        let user = NSUserName()
-        let home = NSHomeDirectory()
-        let cmd = "'\(helperInstallerPath)' '\(coreBinaryPath)' '\(user)' '\(home)' '\(adbPath)'"
-
-        runAdminShellAsync(cmd) { [weak self] ok, errMsg in
-            DispatchQueue.main.async {
+            self.checkVpnHelperAsync { [weak self] ready in
                 guard let self = self else { return }
-                if !ok {
-                    self.setBadge("○ VPN İPTAL EDİLDİ — SİSTEM PROXY'YE DÖNÜLÜYOR", active: false)
-                    self.logLabel.stringValue = errMsg.isEmpty ? "Yönetici izni verilmedi." : errMsg
-                    self.startProxyMode()
+                if ready {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = self.runShellStatus("/usr/bin/sudo", ["-n", self.vpnCtlPath, "start"])
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            self.setTransitioning(false)
+                            if status != 0 {
+                                self.logLabel.stringValue = "VPN yardımcısı başlatılamadı (kod: \(status))."
+                            }
+                            self.pollStatus()
+                        }
+                    }
                     return
                 }
-                self.vpnButton.title = "Tam Sistem VPN Başlat (Tüm Uygulamalar — Tek Tık)"
-                self.logLabel.stringValue = "Yönetici servisi kuruldu! Artık şifresiz ve Mac açılışında otomatik çalışır."
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                    self.pollStatus()
-                    self.refreshPublicIP()
+
+                self.setBadge("● YÖNETİCİ İZNİ İSTENİYOR (YALNIZCA 1 KEZ)...", active: false)
+                let user = NSUserName()
+                let home = NSHomeDirectory()
+                let cmd = "\(self.shellQuote(self.helperInstallerPath)) \(self.shellQuote(self.coreBinaryPath)) \(self.shellQuote(user)) \(self.shellQuote(home)) \(self.shellQuote(self.adbPath))"
+
+                self.runAdminShellAsync(cmd) { ok, errMsg in
+                    DispatchQueue.main.async {
+                        self.setTransitioning(false)
+                        if !ok {
+                            self.setBadge("○ VPN İPTAL EDİLDİ", active: false)
+                            self.logLabel.stringValue = errMsg.isEmpty ? "Yönetici izni verilmedi." : errMsg
+                            self.pollStatus()
+                            return
+                        }
+                        self.helperReady = true
+                        self.vpnButton.title = "Tam Sistem VPN Başlat (Tüm Uygulamalar — Tek Tık)"
+                        self.logLabel.stringValue = "VPN servisi kuruldu! Artık şifresiz ve tek tıkla çalışır."
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            self.pollStatus()
+                        }
+                    }
                 }
             }
         }
     }
 
     @objc private func stopClicked() {
-        stopLocalProxyProcess()
-        if lastKnownTun || FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.phonetunnel.vpn.plist") {
-            stopRootVPN { [weak self] in
-                self?.pollStatus()
-            }
-        } else {
-            runShell("/usr/bin/pkill", ["-TERM", "-f", "phonetunnel-core"])
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                self?.pollStatus()
+        guard !isTransitioning else { return }
+        setTransitioning(true)
+        setBadge("○ TÜNEL DURDURULUYOR...", active: false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.stopLocalProxyProcessSync()
+            if self.lastKnownTun || self.isVpnDaemonInstalled() {
+                self.stopRootVPN { [weak self] in
+                    self?.setTransitioning(false)
+                    self?.pollStatus()
+                }
+            } else {
+                self.runShell("/usr/bin/pkill", ["-TERM", "-f", "phonetunnel-core"])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    self?.setTransitioning(false)
+                    self?.pollStatus()
+                }
             }
         }
     }
 
-    private func stopLocalProxyProcess() {
+    private func stopLocalProxyProcessSync() {
         if let proc = proxyProcess, proc.isRunning {
             proc.terminate()
             let deadline = Date().addingTimeInterval(2.0)
@@ -457,35 +507,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func stopRootVPN(completion: @escaping () -> Void) {
         if FileManager.default.isExecutableFile(atPath: vpnCtlPath) {
-            DispatchQueue.global().async {
-                self.runShell("/usr/bin/sudo", ["-n", self.vpnCtlPath, "stop"])
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                    completion()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let st = self.runShellStatus("/usr/bin/sudo", ["-n", self.vpnCtlPath, "stop"])
+                if st == 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { completion() }
+                    return
+                }
+                let cmd = "/bin/launchctl disable system/com.phonetunnel.vpn 2>/dev/null || true; /bin/launchctl bootout system /Library/LaunchDaemons/com.phonetunnel.vpn.plist 2>/dev/null || true"
+                self.runAdminShellAsync(cmd) { _, _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { completion() }
                 }
             }
             return
         }
-        let cmd = "/bin/launchctl bootout system /Library/LaunchDaemons/com.phonetunnel.vpn.plist 2>/dev/null || true; /usr/bin/pkill -TERM -f 'phonetunnel-core' 2>/dev/null || true"
+        let cmd = "/bin/launchctl disable system/com.phonetunnel.vpn 2>/dev/null || true; /bin/launchctl bootout system /Library/LaunchDaemons/com.phonetunnel.vpn.plist 2>/dev/null || true"
         runAdminShellAsync(cmd) { _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                completion()
-            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { completion() }
         }
     }
 
     @objc private func checkIPClicked() {
         cachedPublicIP = "Kontrol ediliyor..."
         ipLabel.stringValue = "Çıkış IP      : Kontrol ediliyor..."
-        refreshPublicIP()
+        refreshPublicIP(useDirect: lastKnownTun)
     }
 
     @objc private func wakeAndroidClicked() {
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let token = (try? String(contentsOfFile: self.tokenPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             self.runShell(self.adbPath, [
-                "shell", "am", "start-foreground-service",
-                "-n", "com.phonetunnel.app/.TunnelService",
-                "-a", "com.phonetunnel.app.START",
+                "shell", "am", "broadcast", "--user", "0",
+                "-n", "com.phonetunnel.app/.AdbControlReceiver",
+                "-a", "com.phonetunnel.app.ADB_START",
                 "--es", "token", token,
             ])
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
@@ -530,18 +583,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func openLogsClicked() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: logDir))
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/var/log/phonetunnel"))
     }
 
     @objc private func quitApp() {
-        stopLocalProxyProcess()
-        NSApp.terminate(nil)
+        pollTimer?.invalidate()
+        stopLocalProxyProcessSync()
+        if lastKnownTun {
+            stopRootVPN {
+                NSApp.terminate(nil)
+            }
+        } else {
+            NSApp.terminate(nil)
+        }
     }
 
     private func pollStatus() {
         fetchStatus { [weak self] payload in
-            guard let self = self else { return }
-            self.updateUI(with: payload)
+            self?.updateUI(with: payload)
+        }
+    }
+
+    private func fetchStatusWithRetry(attempts: Int, completion: @escaping (TunnelStatusPayload?) -> Void) {
+        fetchStatus { [weak self] payload in
+            if payload != nil || attempts <= 1 {
+                completion(payload)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                    self?.fetchStatusWithRetry(attempts: attempts - 1, completion: completion)
+                }
+            }
         }
     }
 
@@ -567,6 +638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let p = payload else {
             lastKnownTun = false
             lastKnownMode = ""
+            cachedPublicIP = "—"
             setBadge("○ DURDURULDU — TÜNEL KAPALI", active: false)
             modeDetailLabel.stringValue = "Bağlantı Modu : Kapalı"
             ipLabel.stringValue = "Çıkış IP      : —"
@@ -582,7 +654,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lastKnownMode = mode
         lastKnownTun = p.tun_enabled
 
-        let scopeText = p.tun_enabled ? "TAM SİSTEM VPN (\(p.tun_interface ?? "utun"))" : "SİSTEM PROXY (1080/8080)"
+        let routesOn = p.routes_attached ?? p.tun_enabled
+        let scopeText: String
+        if p.tun_enabled {
+            scopeText = routesOn
+                ? "TAM SİSTEM VPN (\(p.tun_interface ?? "utun"))"
+                : "VPN HAZIR (Normal Wi-Fi serbest)"
+        } else {
+            scopeText = "SİSTEM PROXY (1080/8080)"
+        }
 
         if mode == "usb" {
             let serial = p.upstream.usb_serial ?? "Android"
@@ -597,8 +677,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             statusItem.button?.title = p.tun_enabled ? "● PT VPN" : "● PT Wi-Fi"
             menuStatusItem.title = "Aktif: Hotspot (\(hip)) [\(p.tun_enabled ? "VPN" : "Proxy")]"
         } else {
+            cachedPublicIP = "—"
             setBadge("◐ TELEFON BEKLENİYOR (USB veya Hotspot)", active: false)
-            modeDetailLabel.stringValue = "Bağlantı Modu : Telefon aranıyor (USB / Hotspot)..."
+            let summary = p.diagnostic?.summary ?? "USB takın veya telefonun Hotspot'una bağlanın."
+            modeDetailLabel.stringValue = "Durum         : \(summary)"
             statusItem.button?.title = "◐ PT"
             menuStatusItem.title = "Telefon bekleniyor..."
         }
@@ -614,21 +696,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 h.active_tcp, h.active_udp, h.uptime_sec, h.total_conns, ips
             )
         } else {
-            statsLabel.stringValue = "Trafik        : Telefon bağlantısı bekleniyor...\nArayüzler     : USB takın veya telefonun Hotspot'una bağlanın."
+            let diagTxt = p.diagnostic?.summary ?? "Telefon bekleniyor (normal Wi-Fi engellenmez)."
+            statsLabel.stringValue = "Bilgi         : \(diagTxt)\nİpucu         : Telefonda PhoneTunnel'ın açık olduğundan emin olun."
         }
 
         if modeChanged && (mode == "usb" || mode == "hotspot") {
-            refreshPublicIP()
+            refreshPublicIP(useDirect: p.tun_enabled && routesOn)
         }
     }
 
-    private func refreshPublicIP() {
+    private func refreshPublicIP(useDirect: Bool) {
         guard !isCheckingIP else { return }
         isCheckingIP = true
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .utility).async {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-            if self.lastKnownTun {
+            if useDirect {
                 proc.arguments = ["-sS", "--max-time", "6", "https://api.ipify.org"]
             } else {
                 proc.arguments = ["-sS", "--max-time", "6", "--socks5-hostname", "127.0.0.1:1080", "https://api.ipify.org"]
@@ -647,9 +730,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } catch {}
             DispatchQueue.main.async {
                 self.isCheckingIP = false
-                self.cachedPublicIP = result
-                self.ipLabel.stringValue = "Çıkış IP      : \(result)"
-                self.menuIPItem.title = "Çıkış IP: \(result)"
+                if self.lastKnownMode != "" && self.lastKnownMode != "none" {
+                    self.cachedPublicIP = result
+                    self.ipLabel.stringValue = "Çıkış IP      : \(result)"
+                    self.menuIPItem.title = "Çıkış IP: \(result)"
+                }
             }
         }
     }
@@ -673,18 +758,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return String(format: "%.2f GB", d / (1024 * 1024 * 1024))
     }
 
+    private func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     private func runShell(_ path: String, _ args: [String]) {
+        _ = runShellStatus(path, args)
+    }
+
+    @discardableResult
+    private func runShellStatus(_ path: String, _ args: [String]) -> Int32 {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         p.standardOutput = Pipe()
         p.standardError = Pipe()
-        try? p.run()
-        p.waitUntilExit()
+        do {
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        } catch {
+            return -1
+        }
     }
 
     private func runAdminShellAsync(_ script: String, completion: @escaping (Bool, String) -> Void) {
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let escaped = script
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"")

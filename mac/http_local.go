@@ -19,18 +19,18 @@ type LocalHTTPServer struct {
 	listenAddr string
 	upstream   *UpstreamManager
 	socks      *LocalSocks5Server
-	tunActive  func() (bool, string)
+	tunInfo    func() (bool, string, bool)
 	ln         net.Listener
 
 	activeConns atomic.Int64
 }
 
-func NewLocalHTTPServer(listenAddr string, upstream *UpstreamManager, socks *LocalSocks5Server, tunActive func() (bool, string)) *LocalHTTPServer {
+func NewLocalHTTPServer(listenAddr string, upstream *UpstreamManager, socks *LocalSocks5Server, tunInfo func() (bool, string, bool)) *LocalHTTPServer {
 	return &LocalHTTPServer{
 		listenAddr: listenAddr,
 		upstream:   upstream,
 		socks:      socks,
-		tunActive:  tunActive,
+		tunInfo:    tunInfo,
 	}
 }
 
@@ -55,6 +55,7 @@ func (h *LocalHTTPServer) Start(ctx context.Context) error {
 				case <-ctx.Done():
 					return
 				default:
+					time.Sleep(50 * time.Millisecond)
 					continue
 				}
 			}
@@ -69,44 +70,52 @@ func (h *LocalHTTPServer) handleConn(ctx context.Context, client net.Conn) {
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	_ = client.SetReadDeadline(time.Now().Add(15 * time.Second))
 
 	br := bufio.NewReaderSize(client, 32768)
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
 	}
+	_ = client.SetReadDeadline(time.Time{})
 
-	// Local status API (direct request without proxy scheme)
-	if req.Method == http.MethodGet && req.URL.Scheme == "" && req.URL.Path == "/status" {
-		h.writeStatus(client)
+	// Direct local requests (no proxy URL scheme and not CONNECT)
+	if req.Method != http.MethodConnect && req.URL.Scheme == "" {
+		if req.Method == http.MethodGet && req.URL.Path == "/status" {
+			h.writeStatus(client)
+			return
+		}
+		_, _ = client.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 		return
 	}
 
+	genCtx := h.upstream.GenContext()
 	h.activeConns.Add(1)
 	defer h.activeConns.Add(-1)
 
-	target := h.upstream.Active()
-	if target.Mode == ModeNone || target.HTTPAddr == "" {
-		_, _ = client.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 27\r\nConnection: close\r\n\r\nPhoneTunnel upstream offline"))
-		return
-	}
-
-	d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	remote, err := d.DialContext(ctx, "tcp", target.HTTPAddr)
+	remote, err := h.upstream.DialUpstreamHTTP(ctx)
 	if err != nil {
-		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		_, _ = client.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 28\r\nConnection: close\r\n\r\nPhoneTunnel upstream offline"))
 		return
 	}
 	defer remote.Close()
-	if tc, ok := remote.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
 
-	// Inject upstream Proxy-Authorization header
-	req.Header.Set("Proxy-Authorization", h.upstream.BasicAuthHeader())
+	// Cancel stale streams immediately on upstream switch
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+	go func() {
+		select {
+		case <-genCtx.Done():
+			_ = remote.Close()
+			_ = client.Close()
+		case <-ctx.Done():
+			_ = remote.Close()
+			_ = client.Close()
+		case <-doneCh:
+		}
+	}()
 
 	if req.Method == http.MethodConnect {
-		// Forward CONNECT request line & headers cleanly
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("CONNECT %s %s\r\n", req.Host, req.Proto))
 		sb.WriteString(fmt.Sprintf("Host: %s\r\n", req.Host))
@@ -116,12 +125,15 @@ func (h *LocalHTTPServer) handleConn(ctx context.Context, client net.Conn) {
 			return
 		}
 	} else {
+		// Force single-request close so keep-alive clients never send a 2nd request without auth
+		req.Header.Set("Proxy-Authorization", h.upstream.BasicAuthHeader())
+		req.Header.Set("Connection", "close")
+		req.Header.Set("Proxy-Connection", "close")
 		if err := req.WriteProxy(remote); err != nil {
 			return
 		}
 	}
 
-	// Relay remaining buffered bytes + bidirectional stream
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -144,21 +156,24 @@ func (h *LocalHTTPServer) handleConn(ctx context.Context, client net.Conn) {
 func (h *LocalHTTPServer) writeStatus(w io.Writer) {
 	active := h.upstream.Active()
 	health := h.upstream.LastHealth()
+	diag := h.upstream.Diagnostic()
 	tcpN, udpN := h.socks.Stats()
-	tunOn, tunIf := false, ""
-	if h.tunActive != nil {
-		tunOn, tunIf = h.tunActive()
+	tunOn, tunIf, routesAttached := false, "", false
+	if h.tunInfo != nil {
+		tunOn, tunIf, routesAttached = h.tunInfo()
 	}
 
 	payload := map[string]any{
-		"status":         "running",
-		"upstream":       active,
-		"phone_health":   health,
+		"status":          "running",
+		"upstream":        active,
+		"phone_health":    health,
+		"diagnostic":      diag,
 		"local_socks_tcp": tcpN,
 		"local_socks_udp": udpN,
-		"local_http":     h.activeConns.Load(),
-		"tun_enabled":    tunOn,
-		"tun_interface":  tunIf,
+		"local_http":      h.activeConns.Load(),
+		"tun_enabled":     tunOn,
+		"tun_interface":   tunIf,
+		"routes_attached": routesAttached,
 	}
 	b, _ := json.MarshalIndent(payload, "", "  ")
 	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(b))

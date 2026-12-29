@@ -48,6 +48,7 @@ func (s *LocalSocks5Server) Start(ctx context.Context) error {
 				case <-ctx.Done():
 					return
 				default:
+					time.Sleep(50 * time.Millisecond)
 					continue
 				}
 			}
@@ -76,7 +77,6 @@ func (s *LocalSocks5Server) handleConn(ctx context.Context, client net.Conn) {
 	if _, err := io.ReadFull(client, methods); err != nil {
 		return
 	}
-	// Accept No Auth (0x00) locally on 127.0.0.1
 	if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
 		return
 	}
@@ -139,6 +139,8 @@ func (s *LocalSocks5Server) handleTCPConnect(ctx context.Context, client net.Con
 		_, _ = client.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
+
+	genCtx := s.upstream.GenContext()
 	s.activeTCP.Add(1)
 	defer s.activeTCP.Add(-1)
 
@@ -152,6 +154,21 @@ func (s *LocalSocks5Server) handleTCPConnect(ctx context.Context, client net.Con
 	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
 		return
 	}
+
+	// Cancel stale connections immediately if upstream switches (USB <-> Hotspot / wake)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+	go func() {
+		select {
+		case <-genCtx.Done():
+			_ = remote.Close()
+			_ = client.Close()
+		case <-ctx.Done():
+			_ = remote.Close()
+			_ = client.Close()
+		case <-doneCh:
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -172,23 +189,48 @@ func (s *LocalSocks5Server) handleTCPConnect(ctx context.Context, client net.Con
 	wg.Wait()
 }
 
-func (s *LocalSocks5Server) handleUDPAssociate(ctx context.Context, tcpCtrl net.Conn) {
-	s.activeUDP.Add(1)
-	defer s.activeUDP.Add(-1)
+// extractSocks5UDPDest validates RFC 1928 UDP header and returns (atyp, dstPort, ok).
+func extractSocks5UDPDest(pkt []byte) (byte, uint16, bool) {
+	n := len(pkt)
+	if n < 10 || pkt[2] != 0x00 {
+		return 0, 0, false
+	}
+	atyp := pkt[3]
+	switch atyp {
+	case 0x01: // IPv4: 4 + 4 + 2 = 10
+		if n < 10 {
+			return 0, 0, false
+		}
+		return atyp, binary.BigEndian.Uint16(pkt[8:10]), true
+	case 0x03: // Domain: 4 + 1 + len + 2
+		if n < 7 {
+			return 0, 0, false
+		}
+		dlen := int(pkt[4])
+		if n < 4+1+dlen+2 {
+			return 0, 0, false
+		}
+		return atyp, binary.BigEndian.Uint16(pkt[5+dlen : 7+dlen]), true
+	case 0x04: // IPv6: 4 + 16 + 2 = 22
+		if n < 22 {
+			return 0, 0, false
+		}
+		return atyp, binary.BigEndian.Uint16(pkt[20:22]), true
+	default:
+		return 0, 0, false
+	}
+}
 
+// handleUDPAssociate dials Android's UoT (0xF3) LAZILY only after receiving the first non-filtered
+// IPv4 UDP packet. Blocked IPv6 and QUIC (UDP/443) flows close immediately without opening any
+// zombie socket on Android, while DNS (53) and online game UDP flows pass smoothly.
+func (s *LocalSocks5Server) handleUDPAssociate(ctx context.Context, tcpCtrl net.Conn) {
 	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		_, _ = tcpCtrl.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	defer udpConn.Close()
-
-	uotConn, err := s.upstream.DialUpstreamUoT(ctx)
-	if err != nil {
-		_, _ = tcpCtrl.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
-	}
-	defer uotConn.Close()
 
 	localUDPAddr := udpConn.LocalAddr().(*net.UDPAddr)
 	reply := []byte{
@@ -200,98 +242,138 @@ func (s *LocalSocks5Server) handleUDPAssociate(ctx context.Context, tcpCtrl net.
 		return
 	}
 
+	var (
+		uotMu   sync.Mutex
+		uotConn net.Conn
+		peerMu  sync.RWMutex
+		peerAddr *net.UDPAddr
+		writeMu sync.Mutex
+		closed  atomic.Bool
+	)
+
+	closeAll := func() {
+		if closed.Swap(true) {
+			return
+		}
+		_ = udpConn.Close()
+		uotMu.Lock()
+		if uotConn != nil {
+			_ = uotConn.Close()
+		}
+		uotMu.Unlock()
+	}
+	defer closeAll()
+
 	// Monitor TCP control connection: closing TCP control ends UDP associate per RFC 1928
 	go func() {
 		buf := make([]byte, 16)
 		for {
-			_, err := tcpCtrl.Read(buf)
-			if err != nil {
-				_ = udpConn.Close()
-				_ = uotConn.Close()
+			if _, err := tcpCtrl.Read(buf); err != nil {
+				closeAll()
 				return
 			}
 		}
 	}()
 
-	var (
-		peerMu   sync.RWMutex
-		peerAddr *net.UDPAddr
-		writeMu  sync.Mutex
-	)
-
-	// Phone UoT -> Local UDP client
-	go func() {
-		lenBuf := make([]byte, 2)
-		for {
-			_ = uotConn.SetReadDeadline(time.Now().Add(30 * time.Second))
-			if _, err := io.ReadFull(uotConn, lenBuf); err != nil {
-				_ = udpConn.Close()
-				return
-			}
-			frameLen := int(binary.BigEndian.Uint16(lenBuf))
-			if frameLen == 0 {
-				continue // keepalive pong
-			}
-			frame := make([]byte, frameLen)
-			if _, err := io.ReadFull(uotConn, frame); err != nil {
-				_ = udpConn.Close()
-				return
-			}
-			peerMu.RLock()
-			dst := peerAddr
-			peerMu.RUnlock()
-			if dst == nil {
-				continue
-			}
-			// Prepend SOCKS5 UDP header: RSV(0,0), FRAG(0) + frame(ATYP+ADDR+PORT+PAYLOAD)
-			pkt := make([]byte, 3+frameLen)
-			copy(pkt[3:], frame)
-			_, _ = udpConn.WriteToUDP(pkt, dst)
-		}
-	}()
-
-	// Local UDP client -> Phone UoT (with idle timeout so completed DNS queries clean up promptly)
 	buf := make([]byte, 65535)
+	wireBuf := make([]byte, 65537)
+	uotStarted := false
+
 	for {
-		_ = udpConn.SetReadDeadline(time.Now().Add(25 * time.Second))
+		_ = udpConn.SetReadDeadline(time.Now().Add(35 * time.Second))
 		n, src, err := udpConn.ReadFromUDP(buf)
 		if err != nil {
 			return
 		}
-		if n < 10 {
+
+		atyp, dstPort, ok := extractSocks5UDPDest(buf[:n])
+		if !ok {
 			continue
 		}
-		// RFC 1928 UDP header: RSV(2) FRAG(1) ATYP(1) ...
-		if buf[2] != 0x00 {
-			continue // fragmentation unsupported
-		}
-		atyp := buf[3]
-		// Skip IPv6 UDP and QUIC (UDP/443) so browsers cleanly use reliable HTTP/2 TCP/443
-		if atyp == 0x04 {
-			continue
-		}
-		if atyp == 0x01 && n >= 10 {
-			dstPort := binary.BigEndian.Uint16(buf[8:10])
-			if dstPort == 443 {
-				continue
+		// Reject IPv6 UDP and QUIC (UDP/443) for BOTH IPv4 and Domain targets.
+		// If this is the very first packet, exit immediately with zero upstream sockets opened!
+		if atyp == 0x04 || dstPort == 443 {
+			if !uotStarted {
+				return
 			}
+			continue
 		}
 
 		peerMu.Lock()
 		peerAddr = src
 		peerMu.Unlock()
 
-		framePayload := buf[3:n]
-		if len(framePayload) > 65535 {
+		// Lazily open UoT connection on first real allowed UDP packet (DNS, games, VoIP, etc.)
+		if !uotStarted {
+			genCtx := s.upstream.GenContext()
+			conn, derr := s.upstream.DialUpstreamUoT(ctx)
+			if derr != nil {
+				return
+			}
+			uotMu.Lock()
+			if closed.Load() {
+				uotMu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			uotConn = conn
+			uotMu.Unlock()
+			uotStarted = true
+
+			s.activeUDP.Add(1)
+			defer s.activeUDP.Add(-1)
+
+			// Tear down on upstream switch / shutdown
+			go func(gctx context.Context) {
+				select {
+				case <-gctx.Done():
+					closeAll()
+				case <-ctx.Done():
+					closeAll()
+				}
+			}(genCtx)
+
+			// Phone UoT -> Local UDP client
+			go func(c net.Conn) {
+				lenBuf := make([]byte, 2)
+				frameBuf := make([]byte, 65538)
+				for {
+					_ = c.SetReadDeadline(time.Now().Add(35 * time.Second))
+					if _, rerr := io.ReadFull(c, lenBuf); rerr != nil {
+						closeAll()
+						return
+					}
+					frameLen := int(binary.BigEndian.Uint16(lenBuf))
+					if frameLen == 0 {
+						continue
+					}
+					if _, rerr := io.ReadFull(c, frameBuf[3:3+frameLen]); rerr != nil {
+						closeAll()
+						return
+					}
+					frameBuf[0], frameBuf[1], frameBuf[2] = 0x00, 0x00, 0x00
+					peerMu.RLock()
+					dst := peerAddr
+					peerMu.RUnlock()
+					if dst != nil {
+						_, _ = udpConn.WriteToUDP(frameBuf[:3+frameLen], dst)
+						// Refresh client read deadline on reverse activity too
+						_ = udpConn.SetReadDeadline(time.Now().Add(35 * time.Second))
+					}
+				}
+			}(conn)
+		}
+
+		frameLen := n - 3
+		if frameLen <= 0 || frameLen > 65535 {
 			continue
 		}
-		wire := make([]byte, 2+len(framePayload))
-		binary.BigEndian.PutUint16(wire[0:2], uint16(len(framePayload)))
-		copy(wire[2:], framePayload)
+		binary.BigEndian.PutUint16(wireBuf[0:2], uint16(frameLen))
+		copy(wireBuf[2:2+frameLen], buf[3:n])
 
 		writeMu.Lock()
-		_ = uotConn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		_, werr := uotConn.Write(wire)
+		_ = uotConn.SetWriteDeadline(time.Now().Add(8 * time.Second))
+		_, werr := uotConn.Write(wireBuf[:2+frameLen])
 		writeMu.Unlock()
 		if werr != nil {
 			return

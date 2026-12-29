@@ -24,9 +24,11 @@ adb shell cmd appops set --user 0 com.phonetunnel.app RUN_IN_BACKGROUND allow 2>
 adb shell cmd appops set --user 0 com.phonetunnel.app RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
 adb shell cmd appops set --user 0 com.phonetunnel.app START_FOREGROUND allow 2>/dev/null || true
 adb shell am set-standby-bucket --user 0 com.phonetunnel.app active 2>/dev/null || true
-adb shell am start-foreground-service --user 0 \
-  -n com.phonetunnel.app/.TunnelService \
-  -a com.phonetunnel.app.START \
+
+# Wake via DUMP-protected AdbControlReceiver (TunnelService is not exported to 3rd-party apps)
+adb shell am broadcast --user 0 \
+  -n com.phonetunnel.app/.AdbControlReceiver \
+  -a com.phonetunnel.app.ADB_START \
   --es token "$TOKEN"
 
-echo "✓ PhoneTunnel Android cihazına kuruldu, pil kısıtlaması kaldırıldı ve başlatıldı."
+echo "✓ PhoneTunnel v1.2.0 Android cihazına kuruldu ve güvenli ADB alıcısıyla başlatıldı."

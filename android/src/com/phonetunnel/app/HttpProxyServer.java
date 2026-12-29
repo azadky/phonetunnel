@@ -17,6 +17,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -27,40 +31,81 @@ public final class HttpProxyServer {
     private final int port;
     private final String expectedUser;
     private final String expectedPass;
-    private final ThreadPoolExecutor pool;
+    private final ThreadPoolExecutor clientPool;
+    private final ThreadPoolExecutor relayPool;
+    private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
     private volatile boolean running = false;
     private ServerSocket serverSocket;
+    private Thread acceptThread;
 
     public HttpProxyServer(int port, String expectedUser, String expectedPass) {
         this.port = port;
         this.expectedUser = expectedUser;
         this.expectedPass = expectedPass;
-        this.pool = new ThreadPoolExecutor(
-                4, 192, 15L, TimeUnit.SECONDS,
+        this.clientPool = new ThreadPoolExecutor(
+                4, 128, 15L, TimeUnit.SECONDS,
                 new SynchronousQueue<>(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
-        this.pool.allowCoreThreadTimeOut(true);
+                new ThreadPoolExecutor.AbortPolicy());
+        this.clientPool.allowCoreThreadTimeOut(true);
+        this.relayPool = new ThreadPoolExecutor(
+                4, 128, 15L, TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                new ThreadPoolExecutor.AbortPolicy());
+        this.relayPool.allowCoreThreadTimeOut(true);
     }
 
     public void start() throws IOException {
-        serverSocket = new ServerSocket();
-        serverSocket.setReuseAddress(true);
-        serverSocket.bind(new InetSocketAddress("0.0.0.0", port), 128);
+        IOException lastEx = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                ServerSocket ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress("0.0.0.0", port), 128);
+                serverSocket = ss;
+                lastEx = null;
+                break;
+            } catch (IOException e) {
+                lastEx = e;
+                try {
+                    Thread.sleep(250);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        if (lastEx != null) {
+            throw lastEx;
+        }
+
         running = true;
-        pool.execute(() -> {
+        acceptThread = new Thread(() -> {
             while (running) {
                 try {
                     Socket client = serverSocket.accept();
                     client.setTcpNoDelay(true);
                     client.setKeepAlive(true);
-                    pool.execute(() -> handleClient(client));
+                    activeSockets.add(client);
+                    try {
+                        clientPool.execute(() -> handleClient(client));
+                    } catch (RejectedExecutionException rex) {
+                        activeSockets.remove(client);
+                        closeQuietly(client);
+                    }
                 } catch (IOException e) {
                     if (running) {
                         Log.w(TAG, "accept error: " + e.getMessage());
+                        try {
+                            Thread.sleep(50);
+                        } catch (InterruptedException ie) {
+                            break;
+                        }
                     }
                 }
             }
-        });
+        }, "pt-http-accept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
         Log.i(TAG, "HTTP proxy listening on 0.0.0.0:" + port);
     }
 
@@ -71,8 +116,14 @@ public final class HttpProxyServer {
                 serverSocket.close();
             } catch (IOException ignored) {
             }
+            serverSocket = null;
         }
-        pool.shutdownNow();
+        for (Socket s : activeSockets) {
+            closeQuietly(s);
+        }
+        activeSockets.clear();
+        clientPool.shutdownNow();
+        relayPool.shutdownNow();
     }
 
     private void handleClient(Socket client) {
@@ -100,7 +151,7 @@ public final class HttpProxyServer {
                 if (colon > 0) {
                     String k = line.substring(0, colon).trim().toLowerCase(Locale.US);
                     String v = line.substring(colon + 1).trim();
-                    if (k.equals("proxy-authorization") || k.equals("authorization")) {
+                    if (k.equals("proxy-authorization")) {
                         proxyAuth = v;
                     } else if (k.equals("x-tunnel-token")) {
                         headerToken = v;
@@ -111,7 +162,7 @@ public final class HttpProxyServer {
             boolean isHealthReq = method.equalsIgnoreCase("GET") && target.equals("/health");
             boolean allowLocalNoAuth = !isHealthReq
                     && TunnelStats.hotspotNoAuth.get()
-                    && TunnelStats.isPrivateClient(client.getInetAddress());
+                    && TunnelStats.isHotspotOrLoopbackClient(client.getInetAddress());
             boolean authorized = checkAuth(proxyAuth, headerToken) || allowLocalNoAuth;
             if (!authorized) {
                 String resp = "HTTP/1.1 407 Proxy Authentication Required\r\n"
@@ -123,13 +174,12 @@ public final class HttpProxyServer {
                 return;
             }
 
-            if (method.equalsIgnoreCase("GET") && target.equals("/health")) {
+            if (isHealthReq) {
                 sendHealth(out);
                 return;
             }
 
-            client.setSoTimeout(0);
-
+            TunnelStats.touchActivity();
             if (method.equalsIgnoreCase("CONNECT")) {
                 handleConnect(client, in, out, target);
             } else {
@@ -137,6 +187,7 @@ public final class HttpProxyServer {
             }
         } catch (IOException ignored) {
         } finally {
+            activeSockets.remove(client);
             closeQuietly(client);
         }
     }
@@ -172,48 +223,72 @@ public final class HttpProxyServer {
         out.flush();
     }
 
+    private static final class HostPort {
+        final String host;
+        final int port;
+        HostPort(String h, int p) { this.host = h; this.port = p; }
+    }
+
+    private static HostPort parseHostPort(String authority, int defaultPort) {
+        if (authority == null || authority.isEmpty()) return null;
+        try {
+            if (authority.startsWith("[")) {
+                int end = authority.indexOf(']');
+                if (end < 0) return null;
+                String host = authority.substring(1, end);
+                int port = defaultPort;
+                if (end + 1 < authority.length()) {
+                    if (authority.charAt(end + 1) != ':') return null;
+                    port = Integer.parseInt(authority.substring(end + 2));
+                }
+                if (port <= 0 || port > 65535) return null;
+                return new HostPort(host, port);
+            }
+            int colon = authority.lastIndexOf(':');
+            if (colon > 0 && authority.indexOf(':') == colon) {
+                String host = authority.substring(0, colon);
+                int port = Integer.parseInt(authority.substring(colon + 1));
+                if (port <= 0 || port > 65535) return null;
+                return new HostPort(host, port);
+            }
+            return new HostPort(authority, defaultPort);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     private void handleConnect(Socket client, InputStream clientIn, OutputStream clientOut, String target) {
-        String host;
-        int targetPort = 443;
-        if (target.startsWith("[")) {
-            int endBracket = target.indexOf(']');
-            if (endBracket < 0) return;
-            host = target.substring(1, endBracket);
-            if (endBracket + 2 <= target.length() && target.charAt(endBracket + 1) == ':') {
-                targetPort = Integer.parseInt(target.substring(endBracket + 2));
-            }
-        } else {
-            int colon = target.lastIndexOf(':');
-            if (colon > 0) {
-                host = target.substring(0, colon);
-                targetPort = Integer.parseInt(target.substring(colon + 1));
-            } else {
-                host = target;
-            }
+        HostPort hp = parseHostPort(target, 443);
+        if (hp == null) {
+            writeStatus(clientOut, "400 Bad Request");
+            return;
         }
 
         Socket remote = new Socket();
+        activeSockets.add(remote);
         TunnelStats.activeTcp.incrementAndGet();
         TunnelStats.totalConnections.incrementAndGet();
         try {
-            InetAddress resolved = InetAddress.getByName(host);
+            InetAddress resolved = TunnelStats.resolvePreferIPv4(hp.host);
+            if (TunnelStats.isBlockedTarget(resolved)) {
+                writeStatus(clientOut, "403 Forbidden");
+                return;
+            }
             remote.setTcpNoDelay(true);
             remote.setKeepAlive(true);
-            remote.connect(new InetSocketAddress(resolved, targetPort), 15000);
+            remote.connect(new InetSocketAddress(resolved, hp.port), 12000);
 
             clientOut.write("HTTP/1.1 200 Connection Established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
             clientOut.flush();
 
-            relayBidirectional(client, clientIn, clientOut, remote);
+            relayBidirectional(client, clientIn, clientOut, remote, false);
+        } catch (RejectedExecutionException rex) {
+            writeStatus(clientOut, "503 Service Unavailable");
         } catch (IOException e) {
-            try {
-                clientOut.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-                clientOut.flush();
-            } catch (IOException ignored) {
-            }
+            writeStatus(clientOut, "502 Bad Gateway");
         } finally {
             TunnelStats.activeTcp.decrementAndGet();
+            activeSockets.remove(remote);
             closeQuietly(remote);
         }
     }
@@ -221,6 +296,7 @@ public final class HttpProxyServer {
     private void handlePlainHttp(Socket client, InputStream clientIn, OutputStream clientOut,
                                  String method, String target, String version, List<String> headers) {
         Socket remote = new Socket();
+        activeSockets.add(remote);
         TunnelStats.activeTcp.incrementAndGet();
         TunnelStats.totalConnections.incrementAndGet();
         try {
@@ -233,31 +309,38 @@ public final class HttpProxyServer {
             if (host == null) {
                 for (String h : headers) {
                     if (h.toLowerCase(Locale.US).startsWith("host:")) {
-                        String hv = h.substring(5).trim();
-                        int c = hv.lastIndexOf(':');
-                        if (c > 0) {
-                            host = hv.substring(0, c);
-                            targetPort = Integer.parseInt(hv.substring(c + 1));
-                        } else {
-                            host = hv;
+                        HostPort hp = parseHostPort(h.substring(5).trim(), 80);
+                        if (hp != null) {
+                            host = hp.host;
+                            targetPort = hp.port;
                         }
                         break;
                     }
                 }
             }
-            if (host == null) return;
+            if (host == null) {
+                writeStatus(clientOut, "400 Bad Request");
+                return;
+            }
 
-            InetAddress resolved = InetAddress.getByName(host);
+            InetAddress resolved = TunnelStats.resolvePreferIPv4(host);
+            if (TunnelStats.isBlockedTarget(resolved)) {
+                writeStatus(clientOut, "403 Forbidden");
+                return;
+            }
             remote.setTcpNoDelay(true);
             remote.setKeepAlive(true);
-            remote.connect(new InetSocketAddress(resolved, targetPort), 15000);
+            remote.connect(new InetSocketAddress(resolved, targetPort), 12000);
 
             OutputStream remoteOut = remote.getOutputStream();
             StringBuilder req = new StringBuilder();
             req.append(method).append(" ").append(path).append(" ").append(version).append("\r\n");
             for (String h : headers) {
                 String lower = h.toLowerCase(Locale.US);
-                if (lower.startsWith("proxy-authorization:") || lower.startsWith("proxy-connection:")) {
+                if (lower.startsWith("proxy-authorization:")
+                        || lower.startsWith("proxy-connection:")
+                        || lower.startsWith("x-tunnel-token:")
+                        || lower.startsWith("connection:")) {
                     continue;
                 }
                 req.append(h).append("\r\n");
@@ -268,28 +351,24 @@ public final class HttpProxyServer {
             remoteOut.flush();
             TunnelStats.bytesTx.addAndGet(reqBytes.length);
 
-            relayBidirectional(client, clientIn, clientOut, remote);
+            relayBidirectional(client, clientIn, clientOut, remote, true);
         } catch (Exception e) {
-            try {
-                clientOut.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
-                        .getBytes(StandardCharsets.US_ASCII));
-                clientOut.flush();
-            } catch (IOException ignored) {
-            }
+            writeStatus(clientOut, "502 Bad Gateway");
         } finally {
             TunnelStats.activeTcp.decrementAndGet();
+            activeSockets.remove(remote);
             closeQuietly(remote);
         }
     }
 
-    private void relayBidirectional(Socket client, InputStream clientIn, OutputStream clientOut, Socket remote)
-            throws IOException {
+    private void relayBidirectional(Socket client, InputStream clientIn, OutputStream clientOut,
+                                    Socket remote, boolean closeClientOnRemoteEof) throws IOException {
         client.setSoTimeout(90000);
         remote.setSoTimeout(90000);
         InputStream remoteIn = remote.getInputStream();
         OutputStream remoteOut = remote.getOutputStream();
 
-        java.util.concurrent.Future<?> rxFuture = pool.submit(() -> {
+        Future<?> rxFuture = relayPool.submit(() -> {
             byte[] buf = new byte[32768];
             try {
                 int n;
@@ -297,33 +376,51 @@ public final class HttpProxyServer {
                     clientOut.write(buf, 0, n);
                     clientOut.flush();
                     TunnelStats.bytesRx.addAndGet(n);
+                    TunnelStats.touchActivity();
+                }
+            } catch (IOException ignored) {
+            }
+            if (closeClientOnRemoteEof) {
+                closeQuietly(client);
+            } else {
+                try {
+                    client.shutdownOutput();
+                } catch (IOException ignored) {
+                }
+            }
+        });
+
+        try {
+            byte[] buf = new byte[32768];
+            try {
+                int n;
+                while ((n = clientIn.read(buf)) != -1) {
+                    remoteOut.write(buf, 0, n);
+                    remoteOut.flush();
+                    TunnelStats.bytesTx.addAndGet(n);
+                    TunnelStats.touchActivity();
                 }
             } catch (IOException ignored) {
             }
             try {
-                client.shutdownOutput();
+                remote.shutdownOutput();
             } catch (IOException ignored) {
             }
-        });
-
-        byte[] buf = new byte[32768];
-        try {
-            int n;
-            while ((n = clientIn.read(buf)) != -1) {
-                remoteOut.write(buf, 0, n);
-                remoteOut.flush();
-                TunnelStats.bytesTx.addAndGet(n);
+            try {
+                rxFuture.get();
+            } catch (Exception ignored) {
             }
-        } catch (IOException ignored) {
-        }
-        try {
-            remote.shutdownOutput();
-        } catch (IOException ignored) {
-        }
-        try {
-            rxFuture.get(3, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (Exception ignored) {
+        } finally {
             rxFuture.cancel(true);
+        }
+    }
+
+    private static void writeStatus(OutputStream out, String status) {
+        try {
+            String resp = "HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            out.write(resp.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+        } catch (IOException ignored) {
         }
     }
 

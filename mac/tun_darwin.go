@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -14,12 +15,14 @@ import (
 )
 
 type MacTunManager struct {
-	mu          sync.Mutex
-	active      bool
-	ifaceName   string
-	origDNS     map[string][]string
-	dnsServices []string
-	stopCh      chan struct{}
+	mu             sync.Mutex
+	engineRunning  bool
+	routesAttached bool
+	killSwitch     bool
+	ifaceName      string
+	offlineSince   time.Time
+	upstream       *UpstreamManager
+	stopCh         chan struct{}
 }
 
 func pickFreeUtunName() string {
@@ -37,29 +40,47 @@ func pickFreeUtunName() string {
 	return "utun9"
 }
 
-func StartMacTun(socksListenAddr string) (*MacTunManager, error) {
+func runCmdTimeout(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+func runScutilScript(script string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/usr/sbin/scutil")
+	cmd.Stdin = strings.NewReader(script)
+	return cmd.CombinedOutput()
+}
+
+// StartMacTun creates the utun interface and starts tun2socks.
+// Unless killSwitch is true, routes are attached automatically once an upstream phone connects
+// and cleanly detached if the phone stays offline >10s while normal Wi-Fi is available.
+func StartMacTun(socksListenAddr string, upstream *UpstreamManager, killSwitch bool) (*MacTunManager, error) {
 	utunName := pickFreeUtunName()
 	mgr := &MacTunManager{
-		ifaceName: utunName,
-		origDNS:   map[string][]string{},
-		stopCh:    make(chan struct{}),
+		ifaceName:  utunName,
+		killSwitch: killSwitch,
+		upstream:   upstream,
+		stopCh:     make(chan struct{}),
 	}
 
-	// MTU 1280 matches cellular rmnet links and prevents fragmentation/blackholes.
-	// UDPTimeout 15s keeps DNS/UDP sessions lean and avoids socket exhaustion over ADB.
+	// MTU 1280 matches cellular rmnet links; LogLevel=error avoids 4MB/day warn spam;
+	// UDPTimeout 30s keeps online games (Rise of Kingdoms, etc.) responsive while lazy UoT avoids bloat.
 	key := &engine.Key{
 		MTU:        1280,
 		Mark:       0,
 		Proxy:      "socks5://" + socksListenAddr,
 		Device:     "tun://" + utunName,
-		LogLevel:   "warning",
-		UDPTimeout: 15 * time.Second,
+		LogLevel:   "error",
+		UDPTimeout: 30 * time.Second,
 	}
 	engine.Insert(key)
 	engine.Start()
 
 	var found bool
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 25; i++ {
 		if _, err := net.InterfaceByName(utunName); err == nil {
 			found = true
 			break
@@ -71,79 +92,157 @@ func StartMacTun(socksListenAddr string) (*MacTunManager, error) {
 		return nil, fmt.Errorf("utun arayüzü oluşturulamadı (%s) — root/sudo yetkisi gerekiyor", utunName)
 	}
 
-	// IPv4-only utun: avoids IPv6 blackholes on IPv4-only mobile carriers.
-	if out, err := exec.Command("ifconfig", utunName, "inet", "198.18.0.1", "198.18.0.2", "netmask", "255.254.0.0", "mtu", "1280", "up").CombinedOutput(); err != nil {
+	if err := mgr.configureUtunIPv4(utunName); err != nil {
 		engine.Stop()
-		return nil, fmt.Errorf("ifconfig inet hatası: %v (%s)", err, strings.TrimSpace(string(out)))
+		return nil, err
 	}
 
-	mgr.applyRoutes(utunName)
-	mgr.registerScutilService(utunName)
-	mgr.setTunnelDNS()
-	flushMacDNS()
+	mgr.engineRunning = true
 
-	mgr.active = true
+	// Attach immediately if upstream is already ready OR kill-switch is explicitly requested
+	if upstream.Active().Mode != ModeNone || killSwitch {
+		mgr.AttachRoutes()
+	} else {
+		log.Printf("[TUN] %s hazır; telefon (USB/Hotspot) bağlandığında sistem rotaları otomatik devreye girecek.", utunName)
+	}
+
 	go mgr.watchdogLoop(utunName)
-
-	log.Printf("[TUN] Tam sistem VPN tüneli aktif (%s, MTU=1280, IPv4 -> socks5://%s). Wi-Fi kapalıyken bile USB üzerinden tam DNS & trafik hazır.", utunName, socksListenAddr)
 	return mgr, nil
+}
+
+func (m *MacTunManager) configureUtunIPv4(utunName string) error {
+	out, err := runCmdTimeout(4*time.Second, "/sbin/ifconfig", utunName, "inet", "198.18.0.1", "198.18.0.2", "netmask", "255.254.0.0", "mtu", "1280", "up")
+	if err != nil {
+		return fmt.Errorf("ifconfig inet hatası: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *MacTunManager) OnUpstreamChange(mode TunnelMode) {
+	if m == nil {
+		return
+	}
+	if mode != ModeNone {
+		m.mu.Lock()
+		m.offlineSince = time.Time{}
+		m.mu.Unlock()
+		m.AttachRoutes()
+	} else {
+		m.mu.Lock()
+		if m.offlineSince.IsZero() {
+			m.offlineSince = time.Now()
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *MacTunManager) AttachRoutes() {
+	m.mu.Lock()
+	if !m.engineRunning || m.routesAttached {
+		m.mu.Unlock()
+		return
+	}
+	utunName := m.ifaceName
+	m.routesAttached = true
+	m.mu.Unlock()
+
+	_ = m.configureUtunIPv4(utunName)
+	m.applyRoutes(utunName)
+	m.registerScutilDNS(utunName, !hasPhysicalGateway())
+	flushMacDNS()
+	log.Printf("[TUN] Sistem VPN rotaları AKTİF (%s, MTU=1280, IPv4). Tüm trafik telefona yönlendirildi.", utunName)
+}
+
+func (m *MacTunManager) DetachRoutes() {
+	m.mu.Lock()
+	if !m.routesAttached {
+		m.mu.Unlock()
+		return
+	}
+	utunName := m.ifaceName
+	m.routesAttached = false
+	m.mu.Unlock()
+
+	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", utunName)
+	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", utunName)
+	deleteUtunDefaultRoute(utunName)
+	m.removeScutilService()
+	flushMacDNS()
+	log.Printf("[TUN] Telefon çevrimdışı — normal Wi-Fi'nin kilitlenmemesi için sistem rotaları geçici olarak çözüldü.")
 }
 
 func (m *MacTunManager) applyRoutes(utunName string) {
 	// /1 split routes capture all public IPv4 traffic while preserving loopback (127/8)
-	// and directly connected Hotspot/LAN subnets (e.g. 10.24.13.0/24 on en0).
-	_ = exec.Command("route", "-n", "delete", "-net", "0.0.0.0/1").Run()
-	_ = exec.Command("route", "-n", "delete", "-net", "128.0.0.0/1").Run()
-	if out, err := exec.Command("route", "-n", "add", "-net", "0.0.0.0/1", "-interface", utunName).CombinedOutput(); err != nil {
+	// and directly connected Hotspot/LAN subnets (e.g. 10.140.223.0/24 on en0).
+	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "0.0.0.0/1")
+	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "128.0.0.0/1")
+	if out, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "0.0.0.0/1", "-interface", utunName); err != nil {
 		log.Printf("[TUN] 0/1 rota uyarısı: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("route", "-n", "add", "-net", "128.0.0.0/1", "-interface", utunName).CombinedOutput(); err != nil {
+	if out, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "128.0.0.0/1", "-interface", utunName); err != nil {
 		log.Printf("[TUN] 128/1 rota uyarısı: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	// If Wi-Fi/Ethernet are OFF (USB-only mode), ensure a default route exists on utun
-	// so Safari / Network.framework treat the Mac as online.
-	if len(getPhysicalGateways()) == 0 {
-		_ = exec.Command("route", "-n", "add", "-net", "default", "-interface", utunName).Run()
+	// ONLY add an unscoped default route on utun when Wi-Fi/Ethernet are OFF (USB-only mode),
+	// so we NEVER destroy or fight en0's real default route!
+	if !hasPhysicalGateway() {
+		_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "default", "-interface", utunName)
+	} else {
+		deleteUtunDefaultRoute(utunName)
 	}
 }
 
-// registerScutilService registers PhoneTunnel as an active IPv4 + DNS service in macOS
-// SystemConfiguration so that macOS stays "online" with working DNS even when Wi-Fi is OFF
-// and only the USB cable is connected!
-func (m *MacTunManager) registerScutilService(utunName string) {
-	script := fmt.Sprintf(`d.init
-d.add Addresses * 198.18.0.1
-d.add DestAddresses * 198.18.0.2
-d.add SubnetMasks * 255.254.0.0
-d.add InterfaceName %s
-d.add Router 198.18.0.2
-set State:/Network/Service/PhoneTunnel/IPv4
-d.init
-d.add ServerAddresses * 1.1.1.1 8.8.8.8
-d.add SupplementalMatchDomains * ""
-d.add SearchOrder # 1
-set State:/Network/Service/PhoneTunnel/DNS
-quit
-`, utunName)
-	cmd := exec.Command("scutil")
-	cmd.Stdin = strings.NewReader(script)
-	if out, err := cmd.CombinedOutput(); err != nil {
+// deleteUtunDefaultRoute deletes the unscoped default route ONLY IF it currently belongs to utunName.
+// Fixes macOS/BSD bug where `route delete default -interface utun7` ignores -interface and deletes en0's default!
+func deleteUtunDefaultRoute(utunName string) {
+	out, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "default")
+	if err != nil {
+		return
+	}
+	if bytes.Contains(out, []byte("interface: "+utunName+"\n")) || bytes.HasSuffix(bytes.TrimSpace(out), []byte("interface: "+utunName)) {
+		_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "default")
+	}
+}
+
+// registerScutilDNS registers ephemeral DNS (and IPv4 service ONLY in USB-only Wi-Fi-OFF mode)
+// inside macOS configd RAM. Never mutates persistent networksetup Wi-Fi DNS!
+func (m *MacTunManager) registerScutilDNS(utunName string, usbOnly bool) {
+	var sb strings.Builder
+	sb.WriteString("d.init\n")
+	sb.WriteString("d.add ServerAddresses * 1.1.1.1 8.8.8.8\n")
+	sb.WriteString("d.add SupplementalMatchDomains * \"\"\n")
+	sb.WriteString("d.add SearchOrder # 1\n")
+	sb.WriteString("set State:/Network/Service/PhoneTunnel/DNS\n")
+	if usbOnly {
+		sb.WriteString("d.init\n")
+		sb.WriteString("d.add Addresses * 198.18.0.1\n")
+		sb.WriteString("d.add DestAddresses * 198.18.0.2\n")
+		sb.WriteString("d.add SubnetMasks * 255.254.0.0\n")
+		sb.WriteString(fmt.Sprintf("d.add InterfaceName %s\n", utunName))
+		sb.WriteString("d.add Router 198.18.0.2\n")
+		sb.WriteString("set State:/Network/Service/PhoneTunnel/IPv4\n")
+	} else {
+		sb.WriteString("remove State:/Network/Service/PhoneTunnel/IPv4\n")
+	}
+	sb.WriteString("quit\n")
+	if out, err := runScutilScript(sb.String()); err != nil {
 		log.Printf("[TUN] scutil kayıt uyarısı: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 }
 
 func (m *MacTunManager) removeScutilService() {
-	script := `remove State:/Network/Service/PhoneTunnel/IPv4
-remove State:/Network/Service/PhoneTunnel/DNS
-quit
-`
-	cmd := exec.Command("scutil")
-	cmd.Stdin = strings.NewReader(script)
-	_ = cmd.Run()
+	_, _ = runScutilScript("remove State:/Network/Service/PhoneTunnel/IPv4\nremove State:/Network/Service/PhoneTunnel/DNS\nquit\n")
+}
+
+func (m *MacTunManager) hasScutilPhoneTunnelDNS() bool {
+	out, err := runScutilScript("show State:/Network/Service/PhoneTunnel/DNS\nquit\n")
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(out, []byte("1.1.1.1"))
 }
 
 func (m *MacTunManager) watchdogLoop(utunName string) {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(8 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -151,29 +250,61 @@ func (m *MacTunManager) watchdogLoop(utunName string) {
 			return
 		case <-ticker.C:
 			m.mu.Lock()
-			stillActive := m.active
+			running := m.engineRunning
+			attached := m.routesAttached
+			ks := m.killSwitch
+			offSince := m.offlineSince
 			m.mu.Unlock()
-			if !stillActive {
+			if !running {
 				return
 			}
-			// Ensure scutil DNS + IPv4 stay registered if macOS configd resets on Wi-Fi toggle
-			out, err := exec.Command("scutil", "--dns").Output()
-			if err != nil || !bytes.Contains(out, []byte("1.1.1.1")) {
-				m.registerScutilService(utunName)
-				flushMacDNS()
+
+			mode := m.upstream.Active().Mode
+			if mode == ModeNone {
+				if attached && !ks && hasPhysicalGateway() {
+					if offSince.IsZero() {
+						m.mu.Lock()
+						m.offlineSince = time.Now()
+						m.mu.Unlock()
+					} else if time.Since(offSince) >= 10*time.Second {
+						m.DetachRoutes()
+					}
+				}
+				continue
 			}
-			// Ensure /1 routes still point to our utun interface
-			rtOut, err := exec.Command("route", "-n", "get", "1.1.1.1").Output()
-			if err != nil || !bytes.Contains(rtOut, []byte("interface: "+utunName)) {
+
+			// Upstream is active -> ensure routes are attached!
+			if !attached {
+				m.AttachRoutes()
+				continue
+			}
+
+			// Verify utun interface is still UP after sleep/wake
+			if ifc, err := net.InterfaceByName(utunName); err != nil || ifc.Flags&net.FlagUp == 0 {
+				_ = m.configureUtunIPv4(utunName)
+			}
+
+			// Verify BOTH 0.0.0.0/1 and 128.0.0.0/1 routes point to utunName
+			rt1, err1 := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "1.1.1.1")
+			rt2, err2 := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "128.0.0.1")
+			if err1 != nil || !bytes.Contains(rt1, []byte("interface: "+utunName)) ||
+				err2 != nil || !bytes.Contains(rt2, []byte("interface: "+utunName)) {
 				m.applyRoutes(utunName)
 			}
-			// Keep a default route on utun ONLY when no physical Wi-Fi/Ethernet gateway exists (USB-only mode)
-			if len(getPhysicalGateways()) == 0 {
-				if defOut, err := exec.Command("route", "-n", "get", "default").Output(); err != nil || !bytes.Contains(defOut, []byte("interface: "+utunName)) {
-					_ = exec.Command("route", "-n", "add", "-net", "default", "-interface", utunName).Run()
+
+			// Verify ephemeral scutil DNS exists (and USB-only IPv4 state matches physical gateway state)
+			usbOnly := !hasPhysicalGateway()
+			if !m.hasScutilPhoneTunnelDNS() {
+				m.registerScutilDNS(utunName, usbOnly)
+				flushMacDNS()
+			} else if usbOnly {
+				// Ensure unscoped default exists in USB-only mode
+				if defOut, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "default"); err != nil || !bytes.Contains(defOut, []byte("interface: "+utunName)) {
+					m.registerScutilDNS(utunName, true)
+					_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "default", "-interface", utunName)
 				}
 			} else {
-				_ = exec.Command("route", "-n", "delete", "-net", "default", "-interface", utunName).Run()
+				deleteUtunDefaultRoute(utunName)
 			}
 		}
 	}
@@ -185,39 +316,21 @@ func (m *MacTunManager) IsActive() (bool, string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.active, m.ifaceName
+	return m.engineRunning, m.ifaceName
 }
 
-func (m *MacTunManager) setTunnelDNS() {
-	svcs := getActiveMacServices()
-	m.dnsServices = svcs
-	for _, svc := range svcs {
-		out, err := exec.Command("networksetup", "-getdnsservers", svc).Output()
-		if err == nil {
-			text := strings.TrimSpace(string(out))
-			if strings.Contains(text, "There aren't any DNS Servers") {
-				m.origDNS[svc] = []string{"empty"}
-			} else {
-				lines := strings.Split(text, "\n")
-				var clean []string
-				for _, l := range lines {
-					if t := strings.TrimSpace(l); t != "" {
-						clean = append(clean, t)
-					}
-				}
-				if len(clean) == 0 {
-					clean = []string{"empty"}
-				}
-				m.origDNS[svc] = clean
-			}
-		}
-		_ = exec.Command("networksetup", "-setdnsservers", svc, "1.1.1.1", "8.8.8.8").Run()
+func (m *MacTunManager) RoutesAttached() bool {
+	if m == nil {
+		return false
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.routesAttached
 }
 
 func flushMacDNS() {
-	_ = exec.Command("dscacheutil", "-flushcache").Run()
-	_ = exec.Command("killall", "-HUP", "mDNSResponder").Run()
+	_, _ = runCmdTimeout(3*time.Second, "/usr/bin/dscacheutil", "-flushcache")
+	_, _ = runCmdTimeout(3*time.Second, "/usr/bin/killall", "-HUP", "mDNSResponder")
 }
 
 func (m *MacTunManager) Stop() {
@@ -225,30 +338,22 @@ func (m *MacTunManager) Stop() {
 		return
 	}
 	m.mu.Lock()
-	if !m.active {
+	if !m.engineRunning {
 		m.mu.Unlock()
 		return
 	}
-	m.active = false
+	m.engineRunning = false
 	utun := m.ifaceName
+	m.routesAttached = false
 	close(m.stopCh)
 	m.mu.Unlock()
 
-	_ = exec.Command("route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", utun).Run()
-	_ = exec.Command("route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", utun).Run()
-	_ = exec.Command("route", "-n", "delete", "-net", "default", "-interface", utun).Run()
+	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", utun)
+	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", utun)
+	deleteUtunDefaultRoute(utun)
 	m.removeScutilService()
-
-	for _, svc := range m.dnsServices {
-		orig := m.origDNS[svc]
-		if len(orig) == 0 {
-			orig = []string{"empty"}
-		}
-		args := append([]string{"-setdnsservers", svc}, orig...)
-		_ = exec.Command("networksetup", args...).Run()
-	}
 	flushMacDNS()
 
 	engine.Stop()
-	log.Printf("[TUN] Tam sistem VPN tüneli (%s) kapatıldı, rotalar ve DNS eski haline döndürüldü.", utun)
+	log.Printf("[TUN] Tam sistem VPN tüneli (%s) kapatıldı, rotalar ve DNS temizce geri yüklendi.", utun)
 }

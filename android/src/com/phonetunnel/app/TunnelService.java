@@ -1,6 +1,5 @@
 package com.phonetunnel.app;
 
-import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -14,24 +13,23 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
-import android.os.SystemClock;
 import android.util.Log;
 
 import java.security.SecureRandom;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public final class TunnelService extends Service {
     private static final String TAG = "PhoneTunnel.Service";
     private static final String CHANNEL_ID = "phonetunnel_channel";
     private static final int NOTIF_ID = 10808;
-    private static final int REQ_KEEPALIVE = 10820;
-    private static final int REQ_RESTART = 10821;
-    private static final long KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000L; // 10 min watchdog
+    private static final long LOCK_IDLE_RELEASE_MS = 45_000L;
+    private static final long WAKELOCK_LEASE_MS = 10 * 60 * 1000L;
 
     public static final String ACTION_START = "com.phonetunnel.app.START";
     public static final String ACTION_STOP = "com.phonetunnel.app.STOP";
     public static final String ACTION_UPDATE_CONFIG = "com.phonetunnel.app.UPDATE_CONFIG";
-    public static final String ACTION_RESTART_BROADCAST = "com.phonetunnel.app.RESTART_TUNNEL";
-    public static final String ACTION_KEEPALIVE_BROADCAST = "com.phonetunnel.app.KEEPALIVE";
     public static final String EXTRA_TOKEN = "token";
     public static final String EXTRA_HOTSPOT_NO_AUTH = "hotspot_no_auth";
 
@@ -39,14 +37,15 @@ public final class TunnelService extends Service {
     private HttpProxyServer httpProxyServer;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-    private volatile boolean userStopped = false;
+    private ScheduledExecutorService lockScheduler;
+    private final Object lockGuard = new Object();
 
     public static String getOrCreateToken(Context ctx) {
         SharedPreferences prefs = ctx.getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
         String token = prefs.getString(TunnelStats.KEY_TOKEN, null);
         if (token == null || token.trim().isEmpty()) {
             token = generateRandomToken();
-            prefs.edit().putString(TunnelStats.KEY_TOKEN, token).commit();
+            prefs.edit().putString(TunnelStats.KEY_TOKEN, token).apply();
         }
         TunnelStats.currentToken = token;
         return token;
@@ -55,7 +54,7 @@ public final class TunnelService extends Service {
     public static void saveToken(Context ctx, String token) {
         if (token == null || token.trim().isEmpty()) return;
         SharedPreferences prefs = ctx.getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().putString(TunnelStats.KEY_TOKEN, token.trim()).commit();
+        prefs.edit().putString(TunnelStats.KEY_TOKEN, token.trim()).apply();
         TunnelStats.currentToken = token.trim();
     }
 
@@ -80,28 +79,27 @@ public final class TunnelService extends Service {
         String action = intent != null ? intent.getAction() : ACTION_START;
 
         if (ACTION_STOP.equals(action)) {
-            userStopped = true;
             setRunningDesired(false);
-            cancelWatchdogAlarms();
             stopTunnelServers();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
 
-        if (ACTION_UPDATE_CONFIG.equals(action) && intent != null) {
-            if (intent.hasExtra(EXTRA_HOTSPOT_NO_AUTH)) {
+        if (ACTION_UPDATE_CONFIG.equals(action)) {
+            if (intent != null && intent.hasExtra(EXTRA_HOTSPOT_NO_AUTH)) {
                 boolean allow = intent.getBooleanExtra(EXTRA_HOTSPOT_NO_AUTH, true);
                 TunnelStats.hotspotNoAuth.set(allow);
                 getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE)
-                        .edit().putBoolean(TunnelStats.KEY_HOTSPOT_NO_AUTH, allow).commit();
+                        .edit().putBoolean(TunnelStats.KEY_HOTSPOT_NO_AUTH, allow).apply();
             }
-            if (TunnelStats.running.get()) {
-                return START_STICKY;
+            if (!TunnelStats.running.get()) {
+                stopSelf();
+                return START_NOT_STICKY;
             }
+            return START_STICKY;
         }
 
-        userStopped = false;
         String suppliedToken = intent != null ? intent.getStringExtra(EXTRA_TOKEN) : null;
         if (suppliedToken != null && !suppliedToken.trim().isEmpty()) {
             boolean tokenChanged = !suppliedToken.trim().equals(TunnelStats.currentToken);
@@ -124,85 +122,20 @@ public final class TunnelService extends Service {
         }
 
         if (!TunnelStats.running.get()) {
-            startTunnelServers(token);
+            boolean ok = startTunnelServers(token);
+            if (!ok) {
+                // Never leave a zombie foreground service with closed ports
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
         }
-        scheduleKeepAliveAlarm();
 
         return START_STICKY;
     }
 
-    @Override
-    public void onTaskRemoved(Intent rootIntent) {
-        // Samsung One UI may attempt to stop services on Recents swipe; immediately schedule resurrection
-        if (!userStopped && isRunningDesired()) {
-            Log.i(TAG, "Task removed; ensuring TunnelService stays alive");
-            scheduleImmediateRestart();
-        }
-        super.onTaskRemoved(rootIntent);
-    }
-
-    @Override
-    public void onDestroy() {
-        stopTunnelServers();
-        if (!userStopped && isRunningDesired()) {
-            Log.w(TAG, "TunnelService destroyed unexpectedly by system; scheduling immediate restart");
-            scheduleImmediateRestart();
-        }
-        super.onDestroy();
-    }
-
-    private void scheduleKeepAliveAlarm() {
+    private boolean startTunnelServers(String token) {
         try {
-            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
-            if (am == null) return;
-            Intent i = new Intent(this, BootReceiver.class);
-            i.setAction(ACTION_KEEPALIVE_BROADCAST);
-            PendingIntent pi = PendingIntent.getBroadcast(
-                    this, REQ_KEEPALIVE, i,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            long triggerAt = SystemClock.elapsedRealtime() + KEEPALIVE_INTERVAL_MS;
-            am.setInexactRepeating(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, KEEPALIVE_INTERVAL_MS, pi);
-        } catch (Exception e) {
-            Log.w(TAG, "KeepAlive alarm warning: " + e.getMessage());
-        }
-    }
-
-    private void scheduleImmediateRestart() {
-        try {
-            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
-            if (am == null) return;
-            Intent i = new Intent(this, BootReceiver.class);
-            i.setAction(ACTION_RESTART_BROADCAST);
-            PendingIntent pi = PendingIntent.getBroadcast(
-                    this, REQ_RESTART, i,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            long triggerAt = SystemClock.elapsedRealtime() + 2000L;
-            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
-        } catch (Exception e) {
-            Log.w(TAG, "Restart alarm warning: " + e.getMessage());
-        }
-    }
-
-    private void cancelWatchdogAlarms() {
-        try {
-            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
-            if (am == null) return;
-            Intent k = new Intent(this, BootReceiver.class);
-            k.setAction(ACTION_KEEPALIVE_BROADCAST);
-            am.cancel(PendingIntent.getBroadcast(this, REQ_KEEPALIVE, k,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
-
-            Intent r = new Intent(this, BootReceiver.class);
-            r.setAction(ACTION_RESTART_BROADCAST);
-            am.cancel(PendingIntent.getBroadcast(this, REQ_RESTART, r,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void startTunnelServers(String token) {
-        try {
-            acquireLocks();
             TunnelStats.resetSession();
             TunnelStats.currentToken = token;
 
@@ -219,16 +152,20 @@ public final class TunnelService extends Service {
             httpProxyServer.start();
 
             TunnelStats.running.set(true);
+            startDynamicLockMonitor();
             Log.i(TAG, "PhoneTunnel servers started successfully");
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "Failed to start tunnel servers", e);
             TunnelStats.lastError = e.getMessage();
             stopTunnelServers();
+            return false;
         }
     }
 
     private void stopTunnelServers() {
         TunnelStats.running.set(false);
+        stopDynamicLockMonitor();
         if (socks5Server != null) {
             socks5Server.stop();
             socks5Server = null;
@@ -240,45 +177,74 @@ public final class TunnelService extends Service {
         releaseLocks();
     }
 
+    /**
+     * Dynamically holds WakeLock/WifiLock ONLY while traffic is active, releasing after 45s of idle.
+     * Prevents Samsung SDHMS from flagging constant wake-lock battery drain and revoking Doze exemption!
+     */
+    private void startDynamicLockMonitor() {
+        stopDynamicLockMonitor();
+        lockScheduler = Executors.newSingleThreadScheduledExecutor();
+        lockScheduler.scheduleAtFixedRate(() -> {
+            if (!TunnelStats.running.get()) return;
+            boolean hasActive = (TunnelStats.activeTcp.get() + TunnelStats.activeUdp.get()) > 0;
+            boolean recentlyActive = (System.currentTimeMillis() - TunnelStats.lastActivityMs.get()) < LOCK_IDLE_RELEASE_MS;
+            if (hasActive || recentlyActive) {
+                acquireLocks();
+            } else {
+                releaseLocks();
+            }
+        }, 0, 15, TimeUnit.SECONDS);
+    }
+
+    private void stopDynamicLockMonitor() {
+        if (lockScheduler != null) {
+            lockScheduler.shutdownNow();
+            lockScheduler = null;
+        }
+    }
+
     private void acquireLocks() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null && (wakeLock == null || !wakeLock.isHeld())) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneTunnel::TunnelLock");
-                wakeLock.acquire();
+        synchronized (lockGuard) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    if (wakeLock == null) {
+                        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneTunnel::TunnelLock");
+                        wakeLock.setReferenceCounted(false);
+                    }
+                    // Refresh finite safety lease while active
+                    wakeLock.acquire(WAKELOCK_LEASE_MS);
+                }
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
+                    @SuppressWarnings("deprecation")
+                    int mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    wifiLock = wm.createWifiLock(mode, "PhoneTunnel::WifiLock");
+                    wifiLock.setReferenceCounted(false);
+                    wifiLock.acquire();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Lock acquire warning: " + e.getMessage());
             }
-            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-            if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
-                int mode = Build.VERSION.SDK_INT >= 29
-                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
-                wifiLock = wm.createWifiLock(mode, "PhoneTunnel::WifiLock");
-                wifiLock.acquire();
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Lock acquire warning: " + e.getMessage());
         }
     }
 
     private void releaseLocks() {
-        try {
-            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
-        } catch (Exception ignored) {
+        synchronized (lockGuard) {
+            try {
+                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            } catch (Exception ignored) {
+            }
+            try {
+                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+            } catch (Exception ignored) {
+            }
         }
-        try {
-            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
-        } catch (Exception ignored) {
-        }
-    }
-
-    private boolean isRunningDesired() {
-        SharedPreferences prefs = getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
-        return prefs.getBoolean(TunnelStats.KEY_RUNNING_DESIRED, true);
     }
 
     private void setRunningDesired(boolean desired) {
         SharedPreferences prefs = getSharedPreferences(TunnelStats.PREFS_NAME, MODE_PRIVATE);
-        prefs.edit().putBoolean(TunnelStats.KEY_RUNNING_DESIRED, desired).commit();
+        prefs.edit().putBoolean(TunnelStats.KEY_RUNNING_DESIRED, desired).apply();
     }
 
     private void createNotificationChannel() {
@@ -314,6 +280,12 @@ public final class TunnelService extends Service {
                 .addAction(new Notification.Action.Builder(
                         null, "Durdur", stopPi).build())
                 .build();
+    }
+
+    @Override
+    public void onDestroy() {
+        stopTunnelServers();
+        super.onDestroy();
     }
 
     @Override
