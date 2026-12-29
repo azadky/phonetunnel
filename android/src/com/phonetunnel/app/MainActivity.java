@@ -2,6 +2,7 @@ package com.phonetunnel.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -43,6 +44,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService bg = Executors.newSingleThreadExecutor();
     private final AtomicBoolean refreshingIps = new AtomicBoolean(false);
     private volatile List<String> cachedIps = Collections.emptyList();
+    private volatile String currentHotspotIp = "192.168.43.1";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refreshTask = new Runnable() {
@@ -184,21 +186,76 @@ public final class MainActivity extends Activity {
         batteryBtn.setAllCaps(false);
         batteryBtn.setText("Pil Kısıtlamasını Kaldır (Sürekli Çalışma)");
         batteryBtn.setTextColor(Color.WHITE);
-        batteryBtn.setTextSize(13.5f);
+        batteryBtn.setTextSize(13f);
         batteryBtn.setSingleLine(false);
-        batteryBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
-        batteryBtn.setMinimumHeight(dp(44));
+        batteryBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        batteryBtn.setMinimumHeight(dp(40));
         batteryBtn.setBackground(roundRect("#1F2937", 10));
         LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        batLp.topMargin = dp(10);
-        batLp.bottomMargin = dp(6);
+        batLp.topMargin = dp(8);
         batteryBtn.setLayoutParams(batLp);
         batteryBtn.setOnClickListener(v -> openBatteryOptimizationSettings());
         root.addView(batteryBtn);
 
+        Button helpBtn = new Button(this);
+        helpBtn.setAllCaps(false);
+        helpBtn.setText("? Nasıl Bağlanılır? (iPhone / Android / Mac)");
+        helpBtn.setTextColor(Color.parseColor("#58A6FF"));
+        helpBtn.setTextSize(13f);
+        helpBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        helpBtn.setMinimumHeight(dp(40));
+        helpBtn.setBackground(roundRect("#162032", 10));
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        helpLp.topMargin = dp(8);
+        helpLp.bottomMargin = dp(4);
+        helpBtn.setLayoutParams(helpLp);
+        helpBtn.setOnClickListener(v -> showConnectHelpDialog());
+        root.addView(helpBtn);
+
         setContentView(outer);
         outer.requestApplyInsets();
+    }
+
+    private void showConnectHelpDialog() {
+        final String ip = currentHotspotIp;
+        final String token = TunnelStats.currentToken;
+        String guide = "Önce bu telefonda Mobil Erişim Noktası (Hotspot) açın ve yukarıdaki durumun AKTİF olduğundan emin olun.\n\n"
+                + "1) iPhone (Uygulamasız — Wi-Fi Proxy)\n"
+                + "• Ayarlar → Wi-Fi → Bu telefonun Hotspot ağına bağlanın.\n"
+                + "• Ağın sağındaki mavi (i) simgesine dokunun.\n"
+                + "• En alta inin → Proxy'yi Ayarla → Elle (Manual).\n"
+                + "• Sunucu : " + ip + "\n"
+                + "• Kapı   : " + TunnelStats.DEFAULT_HTTP_PORT + "\n"
+                + "• Kimlik Doğrulama: Kapalı (şifresiz proxy açıksa).\n"
+                + "• Sağ üstten Kaydet'e basın.\n\n"
+                + "2) Başka Android Telefon (Wi-Fi Proxy)\n"
+                + "• Ayarlar → Wi-Fi → Hotspot ağı ayarlarına (dişli) dokunun.\n"
+                + "• Proxy → Manuel seçin.\n"
+                + "• Sunucu : " + ip + "\n"
+                + "• Port   : " + TunnelStats.DEFAULT_HTTP_PORT + "\n"
+                + "• Kaydet'e basın.\n\n"
+                + "3) Oyunlar / Tüm Uygulamalar (SOCKS5 VPN)\n"
+                + "• iPhone'da Potatso / Streisand / Shadowrocket gibi bir SOCKS5 istemcisine:\n"
+                + "  Sunucu: " + ip + "  |  Port: " + TunnelStats.DEFAULT_SOCKS_PORT + "\n"
+                + "  Kullanıcı: " + TunnelStats.DEFAULT_USERNAME + "\n"
+                + "  Şifre: " + token + "\n\n"
+                + "4) Mac (PhoneTunnel.app)\n"
+                + "• USB ile bağlayın veya Hotspot'a katılın — otomatik bağlanır.";
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Diğer Cihazlardan Nasıl Bağlanılır?")
+                .setMessage(guide)
+                .setPositiveButton("Tamam", null)
+                .setNeutralButton("Hotspot IP Kopyala", (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Hotspot IP", ip));
+                        Toast.makeText(this, "IP kopyalandı: " + ip, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .show();
     }
 
     private void openBatteryOptimizationSettings() {
@@ -277,6 +334,7 @@ public final class MainActivity extends Activity {
                 if (idx > 0) hotspotIp = entry.substring(idx + 1).trim();
             }
         }
+        currentHotspotIp = hotspotIp;
         tokenView.setText("iPhone / Android Wi-Fi Proxy: " + hotspotIp + ":" + TunnelStats.DEFAULT_HTTP_PORT
                 + "\nSOCKS5: " + TunnelStats.DEFAULT_SOCKS_PORT + "  |  Kullanıcı: " + TunnelStats.DEFAULT_USERNAME
                 + "\nToken : " + TunnelStats.currentToken);
