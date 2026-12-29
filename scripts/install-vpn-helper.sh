@@ -36,6 +36,12 @@ done
 /usr/bin/pkill -TERM -f '/usr/local/libexec/phonetunnel/phonetunnel-core' 2>/dev/null || true
 sleep 0.2
 
+# 1b. Kill any legacy root-owned adb server so adb runs cleanly under REAL_USER
+if /usr/bin/pgrep -u root -f 'adb.*fork-server' >/dev/null 2>&1; then
+  "$ADB_BIN" kill-server 2>/dev/null || /usr/bin/pkill -u root -f 'adb.*fork-server' 2>/dev/null || true
+  sleep 0.3
+fi
+
 # 2. Clean up any legacy persistent Wi-Fi DNS overrides from older versions (v1.2+ uses ephemeral scutil only)
 while IFS= read -r svc; do
   case "$svc" in
@@ -142,7 +148,7 @@ case "${1:-}" in
     wait_core_exit
     ;;
   status)
-    /bin/launchctl print "$LABEL" 2>/dev/null | /usr/bin/head -n 20 || echo "not loaded"
+    /bin/launchctl print "$LABEL" 2>/dev/null | /usr/bin/grep -E "state =|pid =|runs =|forks =|last exit" || echo "not loaded"
     ;;
   *)
     echo "Usage: vpn-ctl {start|stop|status}"

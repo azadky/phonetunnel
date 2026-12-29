@@ -98,6 +98,7 @@ type UpstreamManager struct {
 	lastUSBCheck     time.Time
 
 	fastProbeCh  chan struct{}
+	modeNotifyCh chan TunnelMode
 	onModeChange func(TunnelMode)
 }
 
@@ -144,6 +145,7 @@ func NewUpstreamManager(prefMode, serial, hotspotHost, adbPath, adbHome, adbUser
 		genCtx:          genCtx,
 		genCancel:       genCancel,
 		fastProbeCh:     make(chan struct{}, 1),
+		modeNotifyCh:    make(chan TunnelMode, 1),
 		active: UpstreamTarget{
 			Mode: ModeNone,
 		},
@@ -193,8 +195,23 @@ func findADB(adbHome string) string {
 	return "adb"
 }
 
-// Start launches the non-blocking probe loop (so local :1080/:8080 bind immediately).
+// Start launches the non-blocking probe loop + serialized mode-change notifier.
 func (m *UpstreamManager) Start(ctx context.Context) {
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case mode := <-m.modeNotifyCh:
+				m.mu.RLock()
+				cb := m.onModeChange
+				m.mu.RUnlock()
+				if cb != nil {
+					cb(mode)
+				}
+			}
+		}
+	}()
 	go func() {
 		m.probeOnce(ctx)
 		timer := time.NewTimer(3 * time.Second)
@@ -456,7 +473,6 @@ func (m *UpstreamManager) setActive(target UpstreamTarget, health *PhoneHealth) 
 		m.genCtx, m.genCancel = context.WithCancel(context.Background())
 	}
 	modeChanged := prev.Mode != target.Mode
-	cb := m.onModeChange
 	m.mu.Unlock()
 
 	if oldCancel != nil {
@@ -474,8 +490,20 @@ func (m *UpstreamManager) setActive(target UpstreamTarget, health *PhoneHealth) 
 		}
 	}
 
-	if modeChanged && cb != nil {
-		go cb(target.Mode)
+	if modeChanged {
+		// Non-blocking latest-value delivery into the single serialized callback worker
+		select {
+		case m.modeNotifyCh <- target.Mode:
+		default:
+			select {
+			case <-m.modeNotifyCh:
+			default:
+			}
+			select {
+			case m.modeNotifyCh <- target.Mode:
+			default:
+			}
+		}
 	}
 }
 

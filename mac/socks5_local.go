@@ -323,13 +323,17 @@ func (s *LocalSocks5Server) handleUDPAssociate(ctx context.Context, tcpCtrl net.
 			s.activeUDP.Add(1)
 			defer s.activeUDP.Add(-1)
 
-			// Tear down on upstream switch / shutdown
+			doneCh := make(chan struct{})
+			defer close(doneCh)
+
+			// Tear down on upstream switch / shutdown (exits cleanly via doneCh when UDP session ends!)
 			go func(gctx context.Context) {
 				select {
 				case <-gctx.Done():
 					closeAll()
 				case <-ctx.Done():
 					closeAll()
+				case <-doneCh:
 				}
 			}(genCtx)
 

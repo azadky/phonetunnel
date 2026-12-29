@@ -15,14 +15,17 @@ import (
 )
 
 type MacTunManager struct {
-	mu             sync.Mutex
-	engineRunning  bool
-	routesAttached bool
-	killSwitch     bool
-	ifaceName      string
-	offlineSince   time.Time
-	upstream       *UpstreamManager
-	stopCh         chan struct{}
+	mu               sync.Mutex
+	routeOpMu        sync.Mutex // Serializes ALL OS route & scutil mutations (zero Attach/Detach races!)
+	engineRunning    bool
+	routesAttached   bool
+	addedUtunDefault bool
+	lastUsbOnly      bool
+	killSwitch       bool
+	ifaceName        string
+	offlineSince     time.Time
+	upstream         *UpstreamManager
+	stopCh           chan struct{}
 }
 
 func pickFreeUtunName() string {
@@ -54,9 +57,6 @@ func runScutilScript(script string) ([]byte, error) {
 	return cmd.CombinedOutput()
 }
 
-// StartMacTun creates the utun interface and starts tun2socks.
-// Unless killSwitch is true, routes are attached automatically once an upstream phone connects
-// and cleanly detached if the phone stays offline >10s while normal Wi-Fi is available.
 func StartMacTun(socksListenAddr string, upstream *UpstreamManager, killSwitch bool) (*MacTunManager, error) {
 	utunName := pickFreeUtunName()
 	mgr := &MacTunManager{
@@ -66,8 +66,6 @@ func StartMacTun(socksListenAddr string, upstream *UpstreamManager, killSwitch b
 		stopCh:     make(chan struct{}),
 	}
 
-	// MTU 1280 matches cellular rmnet links; LogLevel=error avoids 4MB/day warn spam;
-	// UDPTimeout 30s keeps online games (Rise of Kingdoms, etc.) responsive while lazy UoT avoids bloat.
 	key := &engine.Key{
 		MTU:        1280,
 		Mark:       0,
@@ -97,9 +95,10 @@ func StartMacTun(socksListenAddr string, upstream *UpstreamManager, killSwitch b
 		return nil, err
 	}
 
+	mgr.mu.Lock()
 	mgr.engineRunning = true
+	mgr.mu.Unlock()
 
-	// Attach immediately if upstream is already ready OR kill-switch is explicitly requested
 	if upstream.Active().Mode != ModeNone || killSwitch {
 		mgr.AttachRoutes()
 	} else {
@@ -137,43 +136,66 @@ func (m *MacTunManager) OnUpstreamChange(mode TunnelMode) {
 }
 
 func (m *MacTunManager) AttachRoutes() {
+	m.routeOpMu.Lock()
+	defer m.routeOpMu.Unlock()
+
 	m.mu.Lock()
 	if !m.engineRunning || m.routesAttached {
 		m.mu.Unlock()
 		return
 	}
+	// Re-check current upstream under lock so stale Attach callbacks never attach when offline
+	if !m.killSwitch && m.upstream.Active().Mode == ModeNone {
+		m.mu.Unlock()
+		return
+	}
 	utunName := m.ifaceName
-	m.routesAttached = true
 	m.mu.Unlock()
 
 	_ = m.configureUtunIPv4(utunName)
-	m.applyRoutes(utunName)
-	m.registerScutilDNS(utunName, !hasPhysicalGateway())
+	usbOnly := !hasPhysicalGateway()
+	m.applyRoutesLocked(utunName, usbOnly)
+	m.registerScutilDNSLocked(utunName, usbOnly)
 	flushMacDNS()
+
+	m.mu.Lock()
+	m.routesAttached = true
+	m.lastUsbOnly = usbOnly
+	m.mu.Unlock()
 	log.Printf("[TUN] Sistem VPN rotaları AKTİF (%s, MTU=1280, IPv4). Tüm trafik telefona yönlendirildi.", utunName)
 }
 
 func (m *MacTunManager) DetachRoutes() {
+	m.routeOpMu.Lock()
+	defer m.routeOpMu.Unlock()
+
 	m.mu.Lock()
 	if !m.routesAttached {
 		m.mu.Unlock()
 		return
 	}
+	// Re-check upstream under lock so we never detach if phone already reconnected!
+	if m.upstream.Active().Mode != ModeNone {
+		m.mu.Unlock()
+		return
+	}
 	utunName := m.ifaceName
-	m.routesAttached = false
 	m.mu.Unlock()
 
 	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", utunName)
 	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", utunName)
-	deleteUtunDefaultRoute(utunName)
-	m.removeScutilService()
+	m.deleteUtunDefaultRouteLocked(utunName)
+	m.removeScutilServiceLocked()
 	flushMacDNS()
+
+	m.mu.Lock()
+	m.routesAttached = false
+	m.lastUsbOnly = false
+	m.mu.Unlock()
 	log.Printf("[TUN] Telefon çevrimdışı — normal Wi-Fi'nin kilitlenmemesi için sistem rotaları geçici olarak çözüldü.")
 }
 
-func (m *MacTunManager) applyRoutes(utunName string) {
-	// /1 split routes capture all public IPv4 traffic while preserving loopback (127/8)
-	// and directly connected Hotspot/LAN subnets (e.g. 10.140.223.0/24 on en0).
+func (m *MacTunManager) applyRoutesLocked(utunName string, usbOnly bool) {
 	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "0.0.0.0/1")
 	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "128.0.0.0/1")
 	if out, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "0.0.0.0/1", "-interface", utunName); err != nil {
@@ -182,30 +204,23 @@ func (m *MacTunManager) applyRoutes(utunName string) {
 	if out, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "128.0.0.0/1", "-interface", utunName); err != nil {
 		log.Printf("[TUN] 128/1 rota uyarısı: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	// ONLY add an unscoped default route on utun when Wi-Fi/Ethernet are OFF (USB-only mode),
-	// so we NEVER destroy or fight en0's real default route!
-	if !hasPhysicalGateway() {
+	if usbOnly {
 		_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "default", "-interface", utunName)
-	} else {
-		deleteUtunDefaultRoute(utunName)
+		m.addedUtunDefault = true
+	} else if m.addedUtunDefault {
+		m.deleteUtunDefaultRouteLocked(utunName)
 	}
 }
 
-// deleteUtunDefaultRoute deletes the unscoped default route ONLY IF it currently belongs to utunName.
-// Fixes macOS/BSD bug where `route delete default -interface utun7` ignores -interface and deletes en0's default!
-func deleteUtunDefaultRoute(utunName string) {
+func (m *MacTunManager) deleteUtunDefaultRouteLocked(utunName string) {
 	out, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "default")
-	if err != nil {
-		return
-	}
-	if bytes.Contains(out, []byte("interface: "+utunName+"\n")) || bytes.HasSuffix(bytes.TrimSpace(out), []byte("interface: "+utunName)) {
+	if err == nil && (bytes.Contains(out, []byte("interface: "+utunName+"\n")) || bytes.HasSuffix(bytes.TrimSpace(out), []byte("interface: "+utunName))) {
 		_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "default")
 	}
+	m.addedUtunDefault = false
 }
 
-// registerScutilDNS registers ephemeral DNS (and IPv4 service ONLY in USB-only Wi-Fi-OFF mode)
-// inside macOS configd RAM. Never mutates persistent networksetup Wi-Fi DNS!
-func (m *MacTunManager) registerScutilDNS(utunName string, usbOnly bool) {
+func (m *MacTunManager) registerScutilDNSLocked(utunName string, usbOnly bool) {
 	var sb strings.Builder
 	sb.WriteString("d.init\n")
 	sb.WriteString("d.add ServerAddresses * 1.1.1.1 8.8.8.8\n")
@@ -229,11 +244,11 @@ func (m *MacTunManager) registerScutilDNS(utunName string, usbOnly bool) {
 	}
 }
 
-func (m *MacTunManager) removeScutilService() {
+func (m *MacTunManager) removeScutilServiceLocked() {
 	_, _ = runScutilScript("remove State:/Network/Service/PhoneTunnel/IPv4\nremove State:/Network/Service/PhoneTunnel/DNS\nquit\n")
 }
 
-func (m *MacTunManager) hasScutilPhoneTunnelDNS() bool {
+func (m *MacTunManager) hasScutilPhoneTunnelDNSLocked() bool {
 	out, err := runScutilScript("show State:/Network/Service/PhoneTunnel/DNS\nquit\n")
 	if err != nil {
 		return false
@@ -241,8 +256,9 @@ func (m *MacTunManager) hasScutilPhoneTunnelDNS() bool {
 	return bytes.Contains(out, []byte("1.1.1.1"))
 }
 
+// watchdogLoop runs every 25s (keeping forks <5k/day) and heals routes/DNS after sleep/wake or Wi-Fi toggle.
 func (m *MacTunManager) watchdogLoop(utunName string) {
-	ticker := time.NewTicker(8 * time.Second)
+	ticker := time.NewTicker(25 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -254,6 +270,7 @@ func (m *MacTunManager) watchdogLoop(utunName string) {
 			attached := m.routesAttached
 			ks := m.killSwitch
 			offSince := m.offlineSince
+			prevUsbOnly := m.lastUsbOnly
 			m.mu.Unlock()
 			if !running {
 				return
@@ -273,39 +290,50 @@ func (m *MacTunManager) watchdogLoop(utunName string) {
 				continue
 			}
 
-			// Upstream is active -> ensure routes are attached!
 			if !attached {
 				m.AttachRoutes()
 				continue
 			}
 
-			// Verify utun interface is still UP after sleep/wake
+			m.routeOpMu.Lock()
+			// Re-verify engine still running & routes attached
+			m.mu.Lock()
+			stillOK := m.engineRunning && m.routesAttached
+			m.mu.Unlock()
+			if !stillOK {
+				m.routeOpMu.Unlock()
+				continue
+			}
+
 			if ifc, err := net.InterfaceByName(utunName); err != nil || ifc.Flags&net.FlagUp == 0 {
 				_ = m.configureUtunIPv4(utunName)
 			}
 
-			// Verify BOTH 0.0.0.0/1 and 128.0.0.0/1 routes point to utunName
+			usbOnly := !hasPhysicalGateway()
 			rt1, err1 := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "1.1.1.1")
 			rt2, err2 := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "128.0.0.1")
 			if err1 != nil || !bytes.Contains(rt1, []byte("interface: "+utunName)) ||
 				err2 != nil || !bytes.Contains(rt2, []byte("interface: "+utunName)) {
-				m.applyRoutes(utunName)
+				m.applyRoutesLocked(utunName, usbOnly)
 			}
 
-			// Verify ephemeral scutil DNS exists (and USB-only IPv4 state matches physical gateway state)
-			usbOnly := !hasPhysicalGateway()
-			if !m.hasScutilPhoneTunnelDNS() {
-				m.registerScutilDNS(utunName, usbOnly)
-				flushMacDNS()
-			} else if usbOnly {
-				// Ensure unscoped default exists in USB-only mode
-				if defOut, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "default"); err != nil || !bytes.Contains(defOut, []byte("interface: "+utunName)) {
-					m.registerScutilDNS(utunName, true)
-					_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "default", "-interface", utunName)
+			// Re-sync scutil DNS & clean up orphaned PhoneTunnel/IPv4 whenever usbOnly changes (e.g. Wi-Fi turned back on)
+			if !m.hasScutilPhoneTunnelDNSLocked() || usbOnly != prevUsbOnly {
+				m.registerScutilDNSLocked(utunName, usbOnly)
+				if usbOnly {
+					if defOut, err := runCmdTimeout(3*time.Second, "/sbin/route", "-n", "get", "default"); err != nil || !bytes.Contains(defOut, []byte("interface: "+utunName)) {
+						_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "add", "-net", "default", "-interface", utunName)
+						m.addedUtunDefault = true
+					}
+				} else if m.addedUtunDefault {
+					m.deleteUtunDefaultRouteLocked(utunName)
 				}
-			} else {
-				deleteUtunDefaultRoute(utunName)
+				flushMacDNS()
+				m.mu.Lock()
+				m.lastUsbOnly = usbOnly
+				m.mu.Unlock()
 			}
+			m.routeOpMu.Unlock()
 		}
 	}
 }
@@ -337,6 +365,9 @@ func (m *MacTunManager) Stop() {
 	if m == nil {
 		return
 	}
+	m.routeOpMu.Lock()
+	defer m.routeOpMu.Unlock()
+
 	m.mu.Lock()
 	if !m.engineRunning {
 		m.mu.Unlock()
@@ -350,8 +381,8 @@ func (m *MacTunManager) Stop() {
 
 	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", utun)
 	_, _ = runCmdTimeout(3*time.Second, "/sbin/route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", utun)
-	deleteUtunDefaultRoute(utun)
-	m.removeScutilService()
+	m.deleteUtunDefaultRouteLocked(utun)
+	m.removeScutilServiceLocked()
 	flushMacDNS()
 
 	engine.Stop()

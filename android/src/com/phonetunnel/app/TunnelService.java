@@ -9,7 +9,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
-import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -24,8 +23,9 @@ public final class TunnelService extends Service {
     private static final String TAG = "PhoneTunnel.Service";
     private static final String CHANNEL_ID = "phonetunnel_channel";
     private static final int NOTIF_ID = 10808;
-    private static final long LOCK_IDLE_RELEASE_MS = 45_000L;
+    private static final long LOCK_IDLE_RELEASE_MS = 30_000L;
     private static final long WAKELOCK_LEASE_MS = 10 * 60 * 1000L;
+    private static final long WAKELOCK_REFRESH_MARGIN_MS = 2 * 60 * 1000L;
 
     public static final String ACTION_START = "com.phonetunnel.app.START";
     public static final String ACTION_STOP = "com.phonetunnel.app.STOP";
@@ -36,7 +36,7 @@ public final class TunnelService extends Service {
     private Socks5Server socks5Server;
     private HttpProxyServer httpProxyServer;
     private PowerManager.WakeLock wakeLock;
-    private WifiManager.WifiLock wifiLock;
+    private long wakeLockExpiresAtMs = 0L;
     private ScheduledExecutorService lockScheduler;
     private final Object lockGuard = new Object();
 
@@ -178,22 +178,23 @@ public final class TunnelService extends Service {
     }
 
     /**
-     * Dynamically holds WakeLock/WifiLock ONLY while traffic is active, releasing after 45s of idle.
-     * Prevents Samsung SDHMS from flagging constant wake-lock battery drain and revoking Doze exemption!
+     * Holds a finite PARTIAL_WAKE_LOCK ONLY while actual bytes are flowing (recentlyActive < 30s),
+     * NOT on idle keep-alive sockets, and refreshes only when <2 min remain on the 10-min lease.
+     * Avoids STA WifiLock drain and prevents Samsung SDHMS from revoking Doze exemption!
      */
     private void startDynamicLockMonitor() {
         stopDynamicLockMonitor();
         lockScheduler = Executors.newSingleThreadScheduledExecutor();
         lockScheduler.scheduleAtFixedRate(() -> {
             if (!TunnelStats.running.get()) return;
-            boolean hasActive = (TunnelStats.activeTcp.get() + TunnelStats.activeUdp.get()) > 0;
-            boolean recentlyActive = (System.currentTimeMillis() - TunnelStats.lastActivityMs.get()) < LOCK_IDLE_RELEASE_MS;
-            if (hasActive || recentlyActive) {
-                acquireLocks();
+            long now = System.currentTimeMillis();
+            boolean recentlyActive = (now - TunnelStats.lastActivityMs.get()) < LOCK_IDLE_RELEASE_MS;
+            if (recentlyActive) {
+                acquireWakeLockIfNeeded(now);
             } else {
                 releaseLocks();
             }
-        }, 0, 15, TimeUnit.SECONDS);
+        }, 5, 20, TimeUnit.SECONDS);
     }
 
     private void stopDynamicLockMonitor() {
@@ -203,25 +204,18 @@ public final class TunnelService extends Service {
         }
     }
 
-    private void acquireLocks() {
+    private void acquireWakeLockIfNeeded(long now) {
         synchronized (lockGuard) {
             try {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-                if (pm != null) {
-                    if (wakeLock == null) {
-                        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneTunnel::TunnelLock");
-                        wakeLock.setReferenceCounted(false);
-                    }
-                    // Refresh finite safety lease while active
-                    wakeLock.acquire(WAKELOCK_LEASE_MS);
+                if (pm == null) return;
+                if (wakeLock == null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneTunnel::TunnelLock");
+                    wakeLock.setReferenceCounted(false);
                 }
-                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
-                if (wm != null && (wifiLock == null || !wifiLock.isHeld())) {
-                    @SuppressWarnings("deprecation")
-                    int mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF;
-                    wifiLock = wm.createWifiLock(mode, "PhoneTunnel::WifiLock");
-                    wifiLock.setReferenceCounted(false);
-                    wifiLock.acquire();
+                if (!wakeLock.isHeld() || (wakeLockExpiresAtMs - now) < WAKELOCK_REFRESH_MARGIN_MS) {
+                    wakeLock.acquire(WAKELOCK_LEASE_MS);
+                    wakeLockExpiresAtMs = now + WAKELOCK_LEASE_MS;
                 }
             } catch (Exception e) {
                 Log.w(TAG, "Lock acquire warning: " + e.getMessage());
@@ -235,10 +229,7 @@ public final class TunnelService extends Service {
                 if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
             } catch (Exception ignored) {
             }
-            try {
-                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
-            } catch (Exception ignored) {
-            }
+            wakeLockExpiresAtMs = 0L;
         }
     }
 
