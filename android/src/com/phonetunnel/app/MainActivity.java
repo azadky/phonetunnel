@@ -71,35 +71,33 @@ public final class MainActivity extends Activity {
     }
 
     private void buildLayout() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(Color.parseColor("#0E1117"));
+
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.parseColor("#0E1117"));
         scroll.setFillViewport(true);
-        scroll.setClipToPadding(false);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        outer.addView(scroll);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        final int padH = dp(18);
-        final int padTop = dp(24);
-        final int padBottom = dp(32);
-        root.setPadding(padH, padTop, padH, padBottom);
+        root.setPadding(dp(16), dp(10), dp(16), dp(14));
         scroll.addView(root);
 
-        // Properly inset for Android 15/16/17 edge-to-edge status & bottom navigation bars
-        scroll.setOnApplyWindowInsetsListener((v, insets) -> {
+        // Inset outer container so content NEVER renders behind status bar or 3-button navigation bar
+        outer.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                root.setPadding(
-                        padH + bars.left,
-                        dp(16) + bars.top,
-                        padH + bars.right,
-                        dp(28) + bars.bottom);
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             } else {
                 @SuppressWarnings("deprecation")
                 int top = insets.getSystemWindowInsetTop();
                 @SuppressWarnings("deprecation")
                 int bottom = insets.getSystemWindowInsetBottom();
-                root.setPadding(padH, dp(16) + top, padH, dp(28) + bottom);
+                v.setPadding(0, top, 0, bottom);
             }
             return insets;
         });
@@ -107,31 +105,31 @@ public final class MainActivity extends Activity {
         TextView title = new TextView(this);
         title.setText("PhoneTunnel");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(26);
+        title.setTextSize(22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
         subtitle.setText("Mac için Sürekli USB & Hotspot İnternet Tüneli");
         subtitle.setTextColor(Color.parseColor("#8B949E"));
-        subtitle.setTextSize(14);
-        subtitle.setPadding(0, dp(4), 0, dp(16));
+        subtitle.setTextSize(12.5f);
+        subtitle.setPadding(0, dp(2), 0, dp(10));
         root.addView(subtitle);
 
         statusBadge = new TextView(this);
-        statusBadge.setTextSize(15);
+        statusBadge.setTextSize(14);
         statusBadge.setTypeface(Typeface.DEFAULT_BOLD);
-        statusBadge.setPadding(dp(14), dp(10), dp(14), dp(10));
+        statusBadge.setPadding(dp(12), dp(8), dp(12), dp(8));
         statusBadge.setGravity(Gravity.CENTER);
         root.addView(statusBadge);
 
         toggleBtn = new Button(this);
         toggleBtn.setAllCaps(false);
-        toggleBtn.setTextSize(16);
+        toggleBtn.setTextSize(15);
         toggleBtn.setTextColor(Color.parseColor("#0E1117"));
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
-        btnLp.topMargin = dp(14);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        btnLp.topMargin = dp(10);
         toggleBtn.setLayoutParams(btnLp);
         toggleBtn.setOnClickListener(v -> {
             Intent svc = new Intent(this, TunnelService.class);
@@ -161,8 +159,8 @@ public final class MainActivity extends Activity {
         Switch bootSwitch = new Switch(this);
         bootSwitch.setText("Telefon açıldığında otomatik başlat");
         bootSwitch.setTextColor(Color.WHITE);
-        bootSwitch.setTextSize(14);
-        bootSwitch.setPadding(dp(4), dp(16), dp(4), dp(8));
+        bootSwitch.setTextSize(13.5f);
+        bootSwitch.setPadding(dp(4), dp(10), dp(4), dp(4));
         bootSwitch.setChecked(prefs.getBoolean(TunnelStats.KEY_AUTO_START, true));
         bootSwitch.setOnCheckedChangeListener((b, checked) ->
                 prefs.edit().putBoolean(TunnelStats.KEY_AUTO_START, checked).apply());
@@ -171,8 +169,8 @@ public final class MainActivity extends Activity {
         Switch hotspotNoAuthSwitch = new Switch(this);
         hotspotNoAuthSwitch.setText("Hotspot cihazlarına şifresiz proxy (Diğer telefonlar)");
         hotspotNoAuthSwitch.setTextColor(Color.WHITE);
-        hotspotNoAuthSwitch.setTextSize(14);
-        hotspotNoAuthSwitch.setPadding(dp(4), dp(8), dp(4), dp(8));
+        hotspotNoAuthSwitch.setTextSize(13.5f);
+        hotspotNoAuthSwitch.setPadding(dp(4), dp(4), dp(4), dp(4));
         boolean noAuthEnabled = prefs.getBoolean(TunnelStats.KEY_HOTSPOT_NO_AUTH, true);
         TunnelStats.hotspotNoAuth.set(noAuthEnabled);
         hotspotNoAuthSwitch.setChecked(noAuthEnabled);
@@ -186,21 +184,21 @@ public final class MainActivity extends Activity {
         batteryBtn.setAllCaps(false);
         batteryBtn.setText("Pil Kısıtlamasını Kaldır (Sürekli Çalışma)");
         batteryBtn.setTextColor(Color.WHITE);
-        batteryBtn.setTextSize(14);
+        batteryBtn.setTextSize(13.5f);
         batteryBtn.setSingleLine(false);
-        batteryBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
-        batteryBtn.setMinimumHeight(dp(48));
+        batteryBtn.setPadding(dp(12), dp(10), dp(12), dp(10));
+        batteryBtn.setMinimumHeight(dp(44));
         batteryBtn.setBackground(roundRect("#1F2937", 10));
         LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        batLp.topMargin = dp(14);
-        batLp.bottomMargin = dp(8);
+        batLp.topMargin = dp(10);
+        batLp.bottomMargin = dp(6);
         batteryBtn.setLayoutParams(batLp);
         batteryBtn.setOnClickListener(v -> openBatteryOptimizationSettings());
         root.addView(batteryBtn);
 
-        setContentView(scroll);
-        scroll.requestApplyInsets();
+        setContentView(outer);
+        outer.requestApplyInsets();
     }
 
     private void openBatteryOptimizationSettings() {
@@ -249,12 +247,12 @@ public final class MainActivity extends Activity {
         long uptimeSec = isRunning && TunnelStats.startTimeMs.get() > 0
                 ? (System.currentTimeMillis() - TunnelStats.startTimeMs.get()) / 1000L
                 : 0;
-        String stats = "Aktif TCP  : " + TunnelStats.activeTcp.get()
-                + "\nAktif UDP  : " + TunnelStats.activeUdp.get()
-                + "\nToplam Bağ.: " + TunnelStats.totalConnections.get()
-                + "\nGönderilen : " + TunnelStats.formatBytes(TunnelStats.bytesTx.get())
-                + "\nİndirilen  : " + TunnelStats.formatBytes(TunnelStats.bytesRx.get())
-                + "\nÇalışma    : " + uptimeSec + " sn";
+        String stats = "TCP: " + TunnelStats.activeTcp.get()
+                + "  |  UDP: " + TunnelStats.activeUdp.get()
+                + "  |  Toplam: " + TunnelStats.totalConnections.get()
+                + "\nGönderilen: " + TunnelStats.formatBytes(TunnelStats.bytesTx.get())
+                + "  |  İndirilen: " + TunnelStats.formatBytes(TunnelStats.bytesRx.get())
+                + "\nÇalışma   : " + uptimeSec + " sn";
         if (TunnelStats.lastError != null && !TunnelStats.lastError.isEmpty()) {
             stats += "\nSon Hata   : " + TunnelStats.lastError;
         }
@@ -279,11 +277,9 @@ public final class MainActivity extends Activity {
                 if (idx > 0) hotspotIp = entry.substring(idx + 1).trim();
             }
         }
-        tokenView.setText("Diğer Telefon / iPhone Wi-Fi Proxy:\n  Sunucu   : " + hotspotIp
-                + "\n  Port     : " + TunnelStats.DEFAULT_HTTP_PORT
-                + "\n\nSOCKS5 Port: " + TunnelStats.DEFAULT_SOCKS_PORT
-                + "\nKullanıcı  : " + TunnelStats.DEFAULT_USERNAME
-                + "\nToken      : " + TunnelStats.currentToken);
+        tokenView.setText("iPhone / Android Wi-Fi Proxy: " + hotspotIp + ":" + TunnelStats.DEFAULT_HTTP_PORT
+                + "\nSOCKS5: " + TunnelStats.DEFAULT_SOCKS_PORT + "  |  Kullanıcı: " + TunnelStats.DEFAULT_USERNAME
+                + "\nToken : " + TunnelStats.currentToken);
 
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
@@ -298,25 +294,25 @@ public final class MainActivity extends Activity {
     private TextView makeCard(LinearLayout parent, String header) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(roundRect("#161B22", 12));
-        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        box.setBackground(roundRect("#161B22", 10));
+        box.setPadding(dp(12), dp(9), dp(12), dp(9));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(14);
+        lp.topMargin = dp(10);
         box.setLayoutParams(lp);
 
         TextView h = new TextView(this);
         h.setText(header);
         h.setTextColor(Color.parseColor("#58A6FF"));
-        h.setTextSize(13);
+        h.setTextSize(12.5f);
         h.setTypeface(Typeface.DEFAULT_BOLD);
         box.addView(h);
 
         TextView body = new TextView(this);
         body.setTextColor(Color.parseColor("#E6EDF3"));
-        body.setTextSize(13);
+        body.setTextSize(12);
         body.setTypeface(Typeface.MONOSPACE);
-        body.setPadding(0, dp(6), 0, 0);
+        body.setPadding(0, dp(4), 0, 0);
         box.addView(body);
 
         parent.addView(box);
